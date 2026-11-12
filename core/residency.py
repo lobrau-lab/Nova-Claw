@@ -71,6 +71,12 @@ class ModelResidencyManager:
         if self.is_model_loaded():
             return True
 
+        from core.model_manager import check_model_requirements
+        requirements = check_model_requirements(self.model_name, backend=self.backend)
+        if not requirements["ok"]:
+            print(f"⚠️ [Model Guard] Refusing '{self.model_name}': {requirements}")
+            return False
+
         print(f"⚡ [MLX Engine] Pinning '{self.model_name}' into Apple Silicon Unified RAM...")
         start_t = time.time()
         try:
@@ -115,6 +121,11 @@ class ModelResidencyManager:
             and ModelResidencyManager._model_name == self.model_name
         ):
             return True
+        from core.model_manager import check_model_requirements
+        requirements = check_model_requirements(self.model_name, backend="embedded")
+        if not requirements["ok"]:
+            print(f"⚠️ [Model Guard] Refusing '{self.model_name}': {requirements}")
+            return False
         print(f"⚡ [Embedded MLX] Loading '{self.model_name}' inside Nova...")
         start_t = time.time()
         try:
