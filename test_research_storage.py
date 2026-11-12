@@ -26,6 +26,11 @@ class ResearchStorageTests(unittest.TestCase):
             result = save_research_report("misc", "No source", "A", "B", [])
         self.assertIn("source", result.lower())
 
+    def test_reports_require_inline_citations(self):
+        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)):
+            result = save_research_report("misc", "No inline citation", "A", "Unsourced finding", [{"url": "https://example.com"}])
+        self.assertIn("inline citations", result.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

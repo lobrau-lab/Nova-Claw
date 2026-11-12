@@ -49,6 +49,8 @@ def save_research_report(
     valid_sources = [s for s in sources if isinstance(s, dict) and str(s.get("url", "")).strip()]
     if not valid_sources:
         return "Error: every research report needs sources with URLs."
+    if not re.search(r"\[\d+\]", findings):
+        return "Error: findings must include inline citations such as [1]."
     target = _category_path(category)
     target.mkdir(parents=True, exist_ok=True)
     report_slug = _slug(title)
