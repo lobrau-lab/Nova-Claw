@@ -6,7 +6,7 @@ and modifies runtime environment settings to provide the optimal environment per
 
 import os
 import json
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 import config
@@ -26,6 +26,9 @@ class HarnessProfile:
     enable_thinking: bool = False
     tool_call_format: str = "json"
     recommended_backend: str = "embedded"
+    variant: str = ""
+    capabilities: tuple[str, ...] = ()
+    required_memory_mb: int = 0
 
 
 _PROFILES: Dict[str, HarnessProfile] = {
@@ -174,7 +177,30 @@ class re:
 def get_harness_profile(model_name: str) -> HarnessProfile:
     """Select a stable overlay from a model path/name without changing the model."""
     family = detect_model_family(model_name)
-    return _PROFILES.get(family, _PROFILES["default"])
+    profile = _PROFILES.get(family, _PROFILES["default"])
+    raw = (model_name or "").strip().lower()
+    entry = None
+    for key, candidate in config.MODEL_CATALOG.items():
+        aliases = [key, *candidate.get("aliases", [])]
+        if raw in {str(alias).lower() for alias in aliases} or raw == str(candidate.get("repo_id", "")).lower():
+            entry = candidate
+            break
+    if entry is None:
+        entry = config.MODEL_CATALOG.get(family)
+    if not entry:
+        return profile
+    overrides = {
+        "temperature": entry.get("temperature", profile.temperature),
+        "top_p": entry.get("top_p", profile.top_p),
+        "max_tokens": entry.get("max_tokens", profile.max_tokens),
+        "max_context_tokens": entry.get("max_context_tokens", profile.max_context_tokens),
+        "kv_cache_slots": entry.get("kv_slots", profile.kv_cache_slots),
+        "enable_thinking": entry.get("enable_thinking", profile.enable_thinking),
+        "variant": entry.get("variant", profile.variant),
+        "capabilities": tuple(entry.get("capabilities", profile.capabilities)),
+        "required_memory_mb": entry.get("required_memory_mb", profile.required_memory_mb),
+    }
+    return replace(profile, **overrides)
 
 
 def auto_tune_environment(model_name: Optional[str] = None, persist: bool = False) -> Dict[str, Any]:
@@ -211,6 +237,9 @@ def auto_tune_environment(model_name: Optional[str] = None, persist: bool = Fals
         "enable_thinking": profile.enable_thinking,
         "tool_call_format": profile.tool_call_format,
         "recommended_backend": profile.recommended_backend,
+        "variant": profile.variant,
+        "capabilities": list(profile.capabilities),
+        "required_memory_mb": profile.required_memory_mb,
         "strictness_factor": config.STRICTNESS_FACTOR,
         "desktop_storage_dir": str(config.ensure_desktop_storage_dir()),
     }

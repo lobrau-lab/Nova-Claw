@@ -9,10 +9,12 @@ import json
 import os
 import subprocess
 import sys
+import importlib.util
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 import config
 from core.harness import auto_tune_environment, detect_model_family, get_harness_profile
+from core.telemetry import get_system_metrics
 
 
 def resolve_model_choice(choice: str) -> Dict[str, Any]:
@@ -27,6 +29,28 @@ def resolve_model_choice(choice: str) -> Dict[str, Any]:
     base["repo_id"] = clean
     base["family"] = family
     return base
+
+
+def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict[str, Any]:
+    resolved = resolve_model_choice(choice)
+    selected_backend = (backend or resolved.get("backend") or config.MODEL_BACKEND).lower()
+    required = int(resolved.get("required_memory_mb", 0))
+    metrics = get_system_metrics()
+    available = float(metrics.get("avail_ram_mb", 0.0))
+    backend_module = "mlx_vlm" if selected_backend == "embedded" else "mlx_lm" if selected_backend == "mlx" else None
+    backend_available = backend_module is None or importlib.util.find_spec(backend_module) is not None
+    enough_memory = available >= required + config.RESERVE_RAM_MB if required else True
+    return {
+        "model_name": resolved["repo_id"],
+        "family": resolved.get("family", "default"),
+        "variant": resolved.get("variant", ""),
+        "backend": selected_backend,
+        "required_memory_mb": required,
+        "available_memory_mb": round(available, 1),
+        "backend_available": backend_available,
+        "enough_memory": enough_memory,
+        "ok": backend_available and enough_memory,
+    }
 
 
 def discover_local_models() -> List[Dict[str, Any]]:
@@ -76,11 +100,14 @@ def select_and_tune_model(choice: str, backend: Optional[str] = None, persist: b
     tuned = auto_tune_environment(repo_id, persist=persist)
     tuned["backend"] = chosen_backend
     tuned["catalog_entry"] = resolved
+    tuned["requirements"] = check_model_requirements(choice, backend=chosen_backend)
     if persist:
         try:
             config.MODEL_STATE_PATH.write_text(json.dumps(tuned, indent=2), encoding="utf-8")
         except Exception:
             pass
+    from core.residency import ModelResidencyManager
+    ModelResidencyManager().switch_model(repo_id, chosen_backend)
     return tuned
 
 

@@ -36,6 +36,8 @@ from skills.author import SkillAuthor
 from skills.omp_hermes_suite import register_omp_hermes_skills
 from skills.local_dev_suite import register_local_dev_skills
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
+from core.model_router import route_model
+from core.telemetry import get_system_metrics
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
 from tools.web_search import execute_web_search, should_search_online
 from tools.system import clean_system_caches, get_system_health
@@ -513,6 +515,18 @@ class NovaVoiceAssistant:
             config.MAX_AGENT_STEPS,
             max(1, int(max_steps)),
         )
+
+        if not resume_task_id and config.MODEL_ROUTING_MODE == "auto":
+            route = route_model(user_text, get_system_metrics())
+            from core.model_manager import resolve_model_choice, select_and_tune_model
+            target_repo = resolve_model_choice(route["model"])["repo_id"]
+            if target_repo != getattr(self.residency, "model_name", ""):
+                tuned = select_and_tune_model(route["model"], persist=False)
+                if hasattr(self.residency, "switch_model"):
+                    self.residency.switch_model(tuned["model_name"], tuned["backend"])
+                else:
+                    self.residency.model_name = tuned["model_name"]
+                    self.residency.backend = tuned["backend"]
 
         base_prompt = (
             "You are Nova (Claw), an autonomous live on-device intelligence and coding agent running on Apple Silicon (M5, 32GB Unified RAM). "

@@ -11,6 +11,7 @@ import json
 import re
 import time
 import html
+import gc
 import urllib.error
 import urllib.request
 from typing import Dict, Any, Optional, List, Tuple
@@ -43,6 +44,22 @@ class ModelResidencyManager:
 
     def is_model_loaded(self) -> bool:
         return ModelResidencyManager._model is not None
+
+    @classmethod
+    def reset_residency(cls) -> None:
+        cls._model = None
+        cls._tokenizer = None
+        cls._processor = None
+        cls._model_name = None
+        cls._lru_cache = None
+        gc.collect()
+
+    def switch_model(self, model_name: str, backend: Optional[str] = None) -> None:
+        requested_backend = (backend or self.backend).lower()
+        if self.is_model_loaded() and (self.model_name != model_name or self.backend != requested_backend):
+            self.reset_residency()
+        self.model_name = model_name
+        self.backend = requested_backend
 
     def _ensure_loaded(self) -> bool:
         """Loads model into 32GB Unified Memory and pins it."""
@@ -92,7 +109,11 @@ class ModelResidencyManager:
             return False
 
     def _ensure_embedded_loaded(self) -> bool:
-        if ModelResidencyManager._model is not None and ModelResidencyManager._processor is not None:
+        if (
+            ModelResidencyManager._model is not None
+            and ModelResidencyManager._processor is not None
+            and ModelResidencyManager._model_name == self.model_name
+        ):
             return True
         print(f"⚡ [Embedded MLX] Loading '{self.model_name}' inside Nova...")
         start_t = time.time()

@@ -110,6 +110,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 8,
         "enable_thinking": False,
+        "capabilities": ["coding", "tools"],
+        "required_memory_mb": 18000,
         "description": "Qwen 2.5 Coder 32B (4-bit MLX) — stable coding fallback.",
     },
     "qwen3.5": {
@@ -124,6 +126,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 10,
         "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning"],
+        "required_memory_mb": 18000,
         "description": "Qwen 3.5 35B-A3B MoE (4-bit MLX) — preferred capable coding model.",
     },
     "qwen": {
@@ -138,6 +142,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 10,
         "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning"],
+        "required_memory_mb": 18000,
         "description": "Qwen 3.5 35B-A3B MoE (4-bit MLX) — Fast coding, XML+JSON tool use, low memory active footprint.",
     },
     "gemma3": {
@@ -152,6 +158,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 6,
         "enable_thinking": False,
+        "capabilities": ["general", "tools"],
+        "required_memory_mb": 19000,
         "description": "Gemma 3 27B Instruct (4-bit MLX) — efficient instruction model.",
     },
     "gemma4": {
@@ -166,6 +174,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 6,
         "enable_thinking": False,
+        "capabilities": ["general", "reasoning", "tools"],
+        "required_memory_mb": 12000,
         "description": "Gemma 4 E4B Instruct (4-bit MLX) — higher-capability general model.",
     },
     "gemma": {
@@ -181,6 +191,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 6,
         "enable_thinking": False,
+        "capabilities": ["general", "tools"],
+        "required_memory_mb": 19000,
         "description": "Gemma 3/4 Instruct (4-bit MLX) — High precision instruction following & single-step verified edits.",
     },
     "deepseek": {
@@ -194,6 +206,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 8,
         "enable_thinking": True,
+        "capabilities": ["reasoning", "coding", "tools"],
+        "required_memory_mb": 24000,
         "description": "DeepSeek R1 Distill 32B (4-bit MLX) — Deep multi-step reasoning, debugging, and math/architecture verification.",
     },
     "gpt-oss": {
@@ -207,6 +221,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "max_context_tokens": 16384,
         "kv_slots": 8,
         "enable_thinking": False,
+        "capabilities": ["structured_tools", "coding"],
+        "required_memory_mb": 16000,
         "description": "GPT-OSS / get-oss 20B (4-bit MLX) — Open-weights OpenAI Harmony-format tool use and structured synthesis.",
     },
 }
@@ -236,11 +252,19 @@ ENABLE_OFFLINE_FALLBACK = os.getenv("NOVA_ENABLE_OFFLINE_FALLBACK", "0") == "1"
 ENABLE_EXTERNAL_SKILLS = os.getenv("NOVA_ENABLE_EXTERNAL_SKILLS", "1") == "1"
 ENABLE_DYNAMIC_SKILLS = os.getenv("NOVA_ENABLE_DYNAMIC_SKILLS", "0") == "1"
 AUTO_TUNE_ENABLED = os.getenv("NOVA_AUTO_TUNE", "1") == "1"
+MODEL_ROUTING_MODE = os.getenv("NOVA_MODEL_ROUTING", "auto").lower()
 
 EMBEDDED_MODEL = os.getenv("NOVA_MODEL", "mlx-community/Qwen3.5-35B-A3B-4bit")
 OMLX_MODEL = os.getenv("NOVA_OMLX_MODEL", "gemma-4-E4B-it-ultra-uncensored-heretic-MLX-4bit-mixed_4_6")
 DEFAULT_MODEL = EMBEDDED_MODEL if MODEL_BACKEND == "embedded" else OMLX_MODEL
 MLX_MODEL_PATH = os.getenv("NOVA_MLX_MODEL", EMBEDDED_MODEL)
+
+_saved_model_state = load_persisted_model_state()
+if _saved_model_state.get("model_name") and not os.getenv("NOVA_IGNORE_MODEL_STATE"):
+    DEFAULT_MODEL = str(_saved_model_state["model_name"])
+    EMBEDDED_MODEL = DEFAULT_MODEL
+    MLX_MODEL_PATH = DEFAULT_MODEL
+    MODEL_BACKEND = str(_saved_model_state.get("backend", MODEL_BACKEND)).lower()
 
 # Retained for callers that still use the legacy Ollama configuration name.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
