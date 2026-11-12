@@ -20,6 +20,9 @@ DESKTOP_DIR = Path.home() / "Desktop"
 DESKTOP_STORAGE_DIR = Path(
     os.getenv("NOVA_DESKTOP_STORAGE_DIR", str(DESKTOP_DIR / "DeepClaw_Notes"))
 ).expanduser()
+RESEARCH_STORAGE_DIR = Path(
+    os.getenv("NOVA_RESEARCH_DIR", str(DESKTOP_DIR / "Nova-Claw_Research"))
+).expanduser()
 
 WORKSPACE_ROOTS = [
     Path.home() / "workspace",
