@@ -65,6 +65,7 @@ MODELS_DIR = Path(os.getenv("NOVA_MODELS_DIR", str(DESKTOP_DIR / "DeepClaw_Model
 LOGS_DIR = APP_DIR / "logs"
 MEMORY_MARKDOWN_PATH = APP_DIR / "memory.md"
 MODEL_STATE_PATH = APP_DIR / "model_state.json"
+INDEX_DB_PATH = Path(os.getenv("NOVA_INDEX_DB", str(APP_DIR / "nova_index.db"))).expanduser()
 
 # +5% Tightened Constraint Factor (0.95 ceiling / 1.05 reserve)
 STRICTNESS_FACTOR = 0.95
@@ -236,10 +237,14 @@ def _local_omlx_api_key() -> str:
     except (OSError, ValueError, TypeError):
         return ""
 
+VALID_MODEL_BACKENDS = frozenset({"embedded", "mlx", "omlx", "ollama"})
+
+
 def load_persisted_model_state() -> Dict[str, Any]:
     try:
         if MODEL_STATE_PATH.is_file():
-            return json.loads(MODEL_STATE_PATH.read_text(encoding="utf-8"))
+            state = json.loads(MODEL_STATE_PATH.read_text(encoding="utf-8"))
+            return state if isinstance(state, dict) else {}
     except Exception:
         pass
     return {}
@@ -260,11 +265,18 @@ DEFAULT_MODEL = EMBEDDED_MODEL if MODEL_BACKEND == "embedded" else OMLX_MODEL
 MLX_MODEL_PATH = os.getenv("NOVA_MLX_MODEL", EMBEDDED_MODEL)
 
 _saved_model_state = load_persisted_model_state()
-if _saved_model_state.get("model_name") and not os.getenv("NOVA_IGNORE_MODEL_STATE"):
-    DEFAULT_MODEL = str(_saved_model_state["model_name"])
+_saved_model_name = _saved_model_state.get("model_name")
+if (
+    isinstance(_saved_model_name, str)
+    and _saved_model_name.strip()
+    and not os.getenv("NOVA_IGNORE_MODEL_STATE")
+):
+    DEFAULT_MODEL = _saved_model_name.strip()
     EMBEDDED_MODEL = DEFAULT_MODEL
     MLX_MODEL_PATH = DEFAULT_MODEL
-    MODEL_BACKEND = str(_saved_model_state.get("backend", MODEL_BACKEND)).lower()
+    _saved_backend = str(_saved_model_state.get("backend", "")).lower()
+    if _saved_backend in VALID_MODEL_BACKENDS:
+        MODEL_BACKEND = _saved_backend
 
 # Retained for callers that still use the legacy Ollama configuration name.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")

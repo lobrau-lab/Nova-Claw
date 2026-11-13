@@ -168,9 +168,12 @@ def test_agent_coding_tools_and_parser():
     with temporary_workspace() as tmp:
         root = Path(tmp)
         with patch.object(config, "DB_PATH", root / "memory.db"), \
+                patch.object(config, "INDEX_DB_PATH", root / "index.db"), \
                 patch.object(config, "WORKSPACE_ROOTS", [root]), \
                 patch("core.job_store.DEFAULT_JOB_DB_PATH", root / "jobs.db"):
             assistant = NovaVoiceAssistant()
+            # Registered tools are indexed with provenance for retrieval
+            assert "read_file" in assistant.registry.execute("search_index", {"query": "read_file", "index": "tools"})
             # Nested JSON tool call extraction
             nested = '{"tool": "create_new_skill", "arguments": {"name": "x", "parameters": {"type": "object"}}}'
             calls = assistant.residency._extract_tool_calls(nested)
@@ -194,6 +197,7 @@ def test_edit_failures_are_recoverable_and_safe():
     with temporary_workspace() as tmp:
         root = Path(tmp)
         with patch.object(config, "DB_PATH", root / "memory.db"), \
+                patch.object(config, "INDEX_DB_PATH", root / "index.db"), \
                 patch.object(config, "WORKSPACE_ROOTS", [root]), \
                 patch("core.job_store.DEFAULT_JOB_DB_PATH", root / "jobs.db"):
             assistant = NovaVoiceAssistant()

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import config
+from core.index_store import IndexStore
 
 
 def _slug(value: str) -> str:
@@ -70,6 +71,13 @@ def save_research_report(
         f"## Limitations and uncertainty\n\n{limitations.strip() or 'Not specified.'}\n\n"
         f"## Sources\n\n" + "\n".join(source_lines) + "\n",
         encoding="utf-8",
+    )
+    IndexStore().index_knowledge(
+        source=str(report_path),
+        title=title,
+        category=_slug(category),
+        text=f"{abstract}\n{findings}\nSources: " + ", ".join(str(s["url"]) for s in valid_sources),
+        metadata={"report": report_path.name, "sources": valid_sources},
     )
     _update_summary(target, title, abstract, report_path.name)
     return f"Saved research report: {report_path}"

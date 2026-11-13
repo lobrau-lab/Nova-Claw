@@ -8,7 +8,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.harness import get_harness_profile
+from core.index_store import IndexStore
 from core.job_store import JobStore
+from core.model_router import route_model
 from core.runner import ExecutionGovernor
 from memory.compactor import ContinuousCompactor
 from skills.registry import Skill, SkillRegistry
@@ -59,6 +61,10 @@ def run_benchmark() -> dict:
         }]
         NovaVoiceAssistant._recover_interrupted_tool_calls(interrupted)
 
+        index_store = IndexStore(root / "index.db")
+        index_store.index_knowledge("bench.md", "Bench", "docs", "deterministic retrieval")
+        index_hits = index_store.search("deterministic", index="knowledge", category="docs")
+
         compactor = ContinuousCompactor.__new__(ContinuousCompactor)
         seen_files = []
         compactor.compact_single_file = lambda path: seen_files.append(path)
@@ -79,6 +85,13 @@ def run_benchmark() -> dict:
             "agent_checkpoint_persists": resumed_checkpoint == [{"role": "user", "content": "benchmark task"}],
             "interrupted_tool_not_replayed": "outcome is unknown" in interrupted[-1]["content"],
             "workspace_scan_opt_in": sweep_count == 0 and not seen_files,
+            "index_roundtrip": len(index_hits) == 1 and index_hits[0]["source"] == "bench.md",
+            "task_routing": (
+                route_model("debug the root cause")["model"] == "deepseek"
+                and route_model("produce a json schema")["model"] == "gpt-oss"
+                and route_model("refactor a module")["model"] == "qwen3.5"
+                and route_model("low memory", {"avail_ram_mb": 1000})["model"] == "qwen2.5"
+            ),
         }
     return {"passed": sum(checks.values()), "total": len(checks), "checks": checks}
 

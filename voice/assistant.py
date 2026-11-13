@@ -38,6 +38,7 @@ from skills.local_dev_suite import register_local_dev_skills
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
 from core.model_router import route_model
 from core.telemetry import get_system_metrics
+from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
 from tools.web_search import execute_web_search, should_search_online
 from tools.system import clean_system_caches, get_system_health
@@ -354,6 +355,21 @@ class NovaVoiceAssistant:
             }, "required": ["category", "title", "abstract", "findings", "sources"], "additionalProperties": False},
             save_research_report,
         ))
+        self.registry.register(Skill(
+            "search_index",
+            "Search the local knowledge, tool, memory, or policy index with provenance and bounded context.",
+            {"type": "object", "properties": {
+                "query": {"type": "string"}, "index": {"type": "string", "enum": ["knowledge", "tools", "memory", "policy"]},
+                "category": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            }, "required": ["query"], "additionalProperties": False},
+            lambda query, index="knowledge", category="", limit=8: json.dumps(
+                IndexStore().search(query, index=index, category=category or None, limit=limit), indent=2, default=str
+            ),
+        ))
+        index_store = IndexStore()
+        for definition in self.registry.list_definitions():
+            function = definition["function"]
+            index_store.index_tool(function["name"], function.get("description", ""), function.get("parameters", {}))
 
     def _approve_mac_action(self, action: str, details: str = "") -> bool:
         return self.allow_mac_control and self.approval_gate.approve(action, details)

@@ -9,7 +9,7 @@ from skills.research_storage import create_research_category, list_research_cate
 
 class ResearchStorageTests(unittest.TestCase):
     def test_category_report_and_summary_are_created(self):
-        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)):
+        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)), patch("config.INDEX_DB_PATH", Path(directory) / "index.db"):
             create_research_category("AI Safety", "Source-backed AI safety research.")
             result = save_research_report(
                 "AI Safety", "Test report", "Abstract", "Finding [1].",
@@ -22,12 +22,12 @@ class ResearchStorageTests(unittest.TestCase):
             self.assertIn("ai-safety", list_research_categories())
 
     def test_reports_require_cited_urls(self):
-        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)):
+        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)), patch("config.INDEX_DB_PATH", Path(directory) / "index.db"):
             result = save_research_report("misc", "No source", "A", "B", [])
         self.assertIn("source", result.lower())
 
     def test_reports_require_inline_citations(self):
-        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)):
+        with tempfile.TemporaryDirectory() as directory, patch("config.RESEARCH_STORAGE_DIR", Path(directory)), patch("config.INDEX_DB_PATH", Path(directory) / "index.db"):
             result = save_research_report("misc", "No inline citation", "A", "Unsourced finding", [{"url": "https://example.com"}])
         self.assertIn("inline citations", result.lower())
 
