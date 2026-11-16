@@ -141,14 +141,31 @@ class ExecutionGovernor:
             if cancel_event and cancel_event.is_set():
                 self.store.update_status(job_id, "CANCELED")
                 return ExecutionResult(job_id, "CANCELED", 130, "", "Command canceled.", duration=time.time() - start_time)
-            # Acquire Resource Lease if heavy
+            # Acquire Resource Lease if heavy (preferring supervisor UDS Metal lease when live)
             lease = None
+            lease_ctx = None
             if resource_class in ("heavy", "metal", "training", "diffusion"):
-                lease = ResourceLease(resource_name="metal_compute", owner=f"nova-{job_id}", timeout=15.0)
                 try:
-                    if not lease.acquire(blocking=True):
-                        raise ResourceLeaseError("Timed out waiting for the Metal resource lease.")
-                except ResourceLeaseError as rle:
+                    from core.lease import ResourceLease as _DefaultResourceLease
+                    from core.supervisor import DEFAULT_SOCKET_PATH, get_active_supervisor, metal_lease
+                    use_uds = (
+                        ResourceLease is _DefaultResourceLease
+                        and (get_active_supervisor() is not None or DEFAULT_SOCKET_PATH.exists())
+                    )
+                    if use_uds:
+                        lease_ctx = metal_lease(owner=f"nova-{job_id}", deadline_s=float(timeout), op_name=resource_class)
+                        lease_ctx.__enter__()
+                    else:
+                        lease = ResourceLease(resource_name="metal_compute", owner=f"nova-{job_id}", timeout=15.0)
+                        if not lease.acquire(blocking=True):
+                            raise ResourceLeaseError("Timed out waiting for the Metal resource lease.")
+                except Exception as rle:
+                    if lease_ctx is not None:
+                        try:
+                            lease_ctx.__exit__(type(rle), rle, rle.__traceback__)
+                        except Exception:
+                            pass
+                        lease_ctx = None
                     self.store.update_status(job_id, "BLOCKED", failure_class="GPU_CONTENTION")
                     return ExecutionResult(
                         job_id=job_id,
@@ -230,6 +247,8 @@ class ExecutionGovernor:
                         proc.stdout.close()
                     if proc.stderr:
                         proc.stderr.close()
+                if lease_ctx is not None:
+                    lease_ctx.__exit__(None, None, None)
                 if lease:
                     lease.release()
 

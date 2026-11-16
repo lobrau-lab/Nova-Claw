@@ -10,6 +10,22 @@ import re
 from typing import Dict, Any
 import config
 
+_MLX_PROBED = False
+_MLX_MODULE: Any = None
+
+
+def _import_mlx() -> Any:
+    """Import mlx.core at most once per process (avoids nanobind re-init if Metal load fails)."""
+    global _MLX_PROBED, _MLX_MODULE
+    if not _MLX_PROBED:
+        _MLX_PROBED = True
+        try:
+            import mlx.core as mx  # type: ignore
+            _MLX_MODULE = mx
+        except Exception:
+            _MLX_MODULE = None
+    return _MLX_MODULE
+
 def get_system_metrics() -> Dict[str, float]:
     """
     Collects memory, swap, and CPU metrics.
@@ -83,12 +99,13 @@ def _get_macos_metrics() -> Dict[str, float]:
         pass
 
     gpu_arch = "Metal GPU"
-    try:
-        import mlx.core as mx
-        info = mx.device_info()
-        gpu_arch = f"{info.get('device_name', cpu_brand)} ({info.get('architecture', 'Metal')})"
-    except Exception:
-        pass
+    mx = _import_mlx()
+    if mx is not None:
+        try:
+            info = mx.device_info()
+            gpu_arch = f"{info.get('device_name', cpu_brand)} ({info.get('architecture', 'Metal')})"
+        except Exception:
+            pass
 
     return {
         "platform": "darwin",

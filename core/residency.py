@@ -12,10 +12,21 @@ import re
 import time
 import html
 import gc
+from contextlib import nullcontext
 import urllib.error
 import urllib.request
 from typing import Dict, Any, Optional, List, Tuple
 import config
+
+
+def _optional_metal_lease(op_name: str):
+    try:
+        from core.supervisor import DEFAULT_SOCKET_PATH, get_active_supervisor, metal_lease
+        if get_active_supervisor() is not None or DEFAULT_SOCKET_PATH.exists():
+            return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name)
+    except Exception:
+        pass
+    return nullcontext()
 
 class ModelResidencyManager:
     _instance = None
@@ -265,19 +276,20 @@ class ModelResidencyManager:
         gen_tps = 0.0
         prompt_tps = 0.0
         peak_gb = 0.0
-        for resp in stream_generate(
-            model,
-            tokenizer,
-            prompt=rest_tokens,
-            max_tokens=max_tokens,
-            prompt_cache=cache,
-            **gen_kwargs,
-        ):
-            chunks.append(resp.text)
-            gen_tokens = getattr(resp, "generation_tokens", gen_tokens + 1)
-            gen_tps = getattr(resp, "generation_tps", gen_tps)
-            prompt_tps = getattr(resp, "prompt_tps", prompt_tps)
-            peak_gb = getattr(resp, "peak_memory", peak_gb)
+        with _optional_metal_lease("mlx_chat"):
+            for resp in stream_generate(
+                model,
+                tokenizer,
+                prompt=rest_tokens,
+                max_tokens=max_tokens,
+                prompt_cache=cache,
+                **gen_kwargs,
+            ):
+                chunks.append(resp.text)
+                gen_tokens = getattr(resp, "generation_tokens", gen_tokens + 1)
+                gen_tps = getattr(resp, "generation_tps", gen_tps)
+                prompt_tps = getattr(resp, "prompt_tps", prompt_tps)
+                peak_gb = getattr(resp, "peak_memory", peak_gb)
 
         raw_output = "".join(chunks)
         dur = max(1e-6, time.time() - start_gen)
@@ -340,16 +352,17 @@ class ModelResidencyManager:
         chunks = []
         last = None
         started = time.time()
-        for result in stream_generate(
-            ModelResidencyManager._model,
-            ModelResidencyManager._processor,
-            prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            enable_thinking=False,
-        ):
-            chunks.append(result.text)
-            last = result
+        with _optional_metal_lease("mlx_embedded_chat"):
+            for result in stream_generate(
+                ModelResidencyManager._model,
+                ModelResidencyManager._processor,
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                enable_thinking=False,
+            ):
+                chunks.append(result.text)
+                last = result
 
         raw_output = "".join(chunks)
         cleaned = re.sub(

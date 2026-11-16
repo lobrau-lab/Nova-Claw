@@ -38,6 +38,7 @@ from training.trainer import ModelTrainer
 from tools.system import clean_system_caches, get_system_health
 from voice.assistant import NovaVoiceAssistant
 from core.job_store import JobStore
+from core.supervisor import get_supervisor, shutdown_supervisor
 
 NOVA_CLI_API = "1"
 
@@ -350,6 +351,60 @@ def _add_shared_runtime_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model-revision", type=str, default=None, help="Immutable Hugging Face revision required for model downloads")
 
 
+def _execute_command(args: argparse.Namespace) -> None:
+    if args.command == "status" or not args.command:
+        if getattr(args, "model", None):
+            select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
+        cmd_status()
+    elif args.command == "hud":
+        assistant = _build_assistant_from_args(args)
+        run_hud(assistant=assistant, once=args.once, voice=args.voice)
+    elif args.command == "repl":
+        cmd_repl(voice=args.voice, args=args)
+    elif args.command == "ask":
+        cmd_ask(args.query, voice=not args.no_voice, args=args)
+    elif args.command == "model":
+        cmd_model(
+            action=args.action,
+            target=args.target or args.model,
+            backend=args.backend,
+            extra_flags=config.parse_additional_flags(args.additional_flags),
+            revision=args.model_revision,
+        )
+    elif args.command == "download-model":
+        cmd_model(
+            action="download",
+            target=args.target,
+            backend=args.backend,
+            extra_flags=config.parse_additional_flags(args.additional_flags),
+            revision=args.model_revision,
+        )
+    elif args.command == "note":
+        saved = save_note_to_desktop(title=args.title, content=args.content, subfolder=args.subfolder)
+        print(f"Saved note to Desktop folder: {saved}")
+    elif args.command == "agent-card":
+        print(json.dumps(NovaVoiceAssistant().get_agent_card(), indent=2))
+    elif args.command == "serve-a2a":
+        from core.a2a_server import serve_a2a
+        serve_a2a(port=args.port)
+    elif args.command == "continue":
+        cmd_continue(args.task_id, voice=not args.no_voice)
+    elif args.command == "discard-task":
+        cmd_discard_task(args.task_id)
+    elif args.command == "live":
+        cmd_live(mode=args.mode, args=args)
+    elif args.command == "train":
+        cmd_train()
+    elif args.command == "clean":
+        cmd_clean()
+    elif args.command == "benchmark":
+        raise SystemExit(0 if cmd_benchmark() else 1)
+    elif args.command == "doctor":
+        raise SystemExit(cmd_doctor())
+    elif args.command == "jobs":
+        cmd_jobs(status=args.status, limit=args.limit)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Nova-Claw System Controller (Mac M5)")
     parser.add_argument("--api-version", action="version", version=NOVA_CLI_API)
@@ -410,57 +465,13 @@ def main():
     discard_p.add_argument("task_id", type=str, help="Agent task ID")
 
     args = parser.parse_args()
-    if args.command == "status" or not args.command:
-        if getattr(args, "model", None):
-            select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
-        cmd_status()
-    elif args.command == "hud":
-        assistant = _build_assistant_from_args(args)
-        run_hud(assistant=assistant, once=args.once, voice=args.voice)
-    elif args.command == "repl":
-        cmd_repl(voice=args.voice, args=args)
-    elif args.command == "ask":
-        cmd_ask(args.query, voice=not args.no_voice, args=args)
-    elif args.command == "model":
-        cmd_model(
-            action=args.action,
-            target=args.target or args.model,
-            backend=args.backend,
-            extra_flags=config.parse_additional_flags(args.additional_flags),
-            revision=args.model_revision,
-        )
-    elif args.command == "download-model":
-        cmd_model(
-            action="download",
-            target=args.target,
-            backend=args.backend,
-            extra_flags=config.parse_additional_flags(args.additional_flags),
-            revision=args.model_revision,
-        )
-    elif args.command == "note":
-        saved = save_note_to_desktop(title=args.title, content=args.content, subfolder=args.subfolder)
-        print(f"Saved note to Desktop folder: {saved}")
-    elif args.command == "agent-card":
-        print(json.dumps(NovaVoiceAssistant().get_agent_card(), indent=2))
-    elif args.command == "serve-a2a":
-        from core.a2a_server import serve_a2a
-        serve_a2a(port=args.port)
-    elif args.command == "continue":
-        cmd_continue(args.task_id, voice=not args.no_voice)
-    elif args.command == "discard-task":
-        cmd_discard_task(args.task_id)
-    elif args.command == "live":
-        cmd_live(mode=args.mode, args=args)
-    elif args.command == "train":
-        cmd_train()
-    elif args.command == "clean":
-        cmd_clean()
-    elif args.command == "benchmark":
-        raise SystemExit(0 if cmd_benchmark() else 1)
-    elif args.command == "doctor":
-        raise SystemExit(cmd_doctor())
-    elif args.command == "jobs":
-        cmd_jobs(status=args.status, limit=args.limit)
+    # One supervisor per CLI process: Metal lease + SQLite writer + CAS memory.
+    supervisor = None if os.getenv("NOVA_DISABLE_SUPERVISOR", "0") == "1" else get_supervisor()
+    try:
+        _execute_command(args)
+    finally:
+        if supervisor is not None:
+            shutdown_supervisor()
 
 
 if __name__ == "__main__":

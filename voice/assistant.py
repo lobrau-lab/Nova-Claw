@@ -64,7 +64,7 @@ class NovaVoiceAssistant:
         self.additional_flags = config.parse_additional_flags(additional_flags or config.ADDITIONAL_FLAGS)
         self.allow_shell = allow_shell
         self.allow_mac_control = allow_mac_control
-        self.approval_gate = ApprovalGate(interactive=allow_mac_control and sys.stdin.isatty())
+        self.approval_gate = ApprovalGate(interactive=allow_mac_control and bool(sys.stdin and sys.stdin.isatty()))
         self.residency = ModelResidencyManager(model_name=model_name)
         if config.AUTO_TUNE_ENABLED:
             self.auto_tune_state = auto_tune_environment(self.residency.model_name, persist=False)

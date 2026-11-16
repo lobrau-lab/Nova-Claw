@@ -84,14 +84,29 @@ class _ClosingConnection(sqlite3.Connection):
 
 
 class MemoryStore:
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, writer: Optional[Any] = None):
         self.db_path = db_path or config.DB_PATH
+        self._writer = writer
         self.init_db()
 
+    def _active_writer(self) -> Optional[Any]:
+        if self._writer is not None:
+            return self._writer
+        try:
+            from core.supervisor import get_active_supervisor
+            sup = get_active_supervisor()
+            if sup is not None and Path(self.db_path).expanduser().resolve() == Path(config.DB_PATH).expanduser().resolve():
+                return sup.writer
+        except Exception:
+            pass
+        return None
+
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, factory=_ClosingConnection)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, factory=_ClosingConnection)
         try:
             conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA synchronous = NORMAL;")
         except Exception:
             pass
@@ -104,10 +119,19 @@ class MemoryStore:
             conn.executescript(SCHEMA)
 
     def add_memory(self, content: str, category: str = "general", importance: float = 5.0) -> int:
+        ts = time.time()
+        writer = self._active_writer()
+        if writer is not None:
+            return int(writer.submit_write(
+                lambda conn: conn.execute(
+                    "INSERT INTO memories (timestamp, category, content, importance) VALUES (?, ?, ?, ?)",
+                    (ts, category, content, importance),
+                ).lastrowid
+            ))
         with self.get_connection() as conn:
             cur = conn.execute(
                 "INSERT INTO memories (timestamp, category, content, importance) VALUES (?, ?, ?, ?)",
-                (time.time(), category, content, importance)
+                (ts, category, content, importance)
             )
             return cur.lastrowid
 
@@ -125,13 +149,16 @@ class MemoryStore:
             return [dict(r) for r in cur.fetchall()]
 
     def record_trace(self, prompt: str, completion: str, tool_name: str = "", tool_args: str = "", tool_result: str = "", success: bool = True) -> int:
-        with self.get_connection() as conn:
-            cur = conn.execute(
-                """INSERT INTO training_traces 
+        ts = time.time()
+        params = (prompt, completion, tool_name, tool_args, tool_result, 1 if success else 0, 1.0 if success else 0.0, ts)
+        sql = """INSERT INTO training_traces 
                    (prompt, completion, tool_name, tool_args, tool_result, success, score, timestamp)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (prompt, completion, tool_name, tool_args, tool_result, 1 if success else 0, 1.0 if success else 0.0, time.time())
-            )
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)"""
+        writer = self._active_writer()
+        if writer is not None:
+            return int(writer.submit_write(lambda conn: conn.execute(sql, params).lastrowid))
+        with self.get_connection() as conn:
+            cur = conn.execute(sql, params)
             return cur.lastrowid
 
     def get_successful_traces(self, limit: int = 1000) -> List[Dict[str, Any]]:
@@ -143,13 +170,21 @@ class MemoryStore:
             return [dict(r) for r in cur.fetchall()]
 
     def record_harness_trace(self, event: Dict[str, Any]) -> int:
-        with self.get_connection() as conn:
-            cur = conn.execute(
-                """INSERT INTO harness_traces
+        ts = time.time()
+        params = (
+            event.get("tool", ""),
+            int(bool(event.get("valid"))),
+            int(bool(event.get("success"))),
+            event.get("duration_ms", 0.0),
+            event.get("error", ""),
+            ts,
+        )
+        sql = """INSERT INTO harness_traces
                    (tool_name, valid, success, duration_ms, error, timestamp)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (event.get("tool", ""), int(bool(event.get("valid"))),
-                 int(bool(event.get("success"))), event.get("duration_ms", 0.0),
-                 event.get("error", ""), time.time()),
-            )
+                   VALUES (?, ?, ?, ?, ?, ?)"""
+        writer = self._active_writer()
+        if writer is not None:
+            return int(writer.submit_write(lambda conn: conn.execute(sql, params).lastrowid))
+        with self.get_connection() as conn:
+            cur = conn.execute(sql, params)
             return cur.lastrowid

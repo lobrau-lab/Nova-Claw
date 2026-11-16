@@ -39,3 +39,5 @@ httpx2==2.16.0
 anyio==4.16.0
 annotated-doc==0.0.5
 markupsafe==3.0.4
+# P0 persistence: SQLite vector projections (vec0) for canonical memory records.
+sqlite-vec==0.1.9

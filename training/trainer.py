@@ -56,8 +56,15 @@ class ModelTrainer:
             }
 
         start_time = time.time()
-        # Step 3: Run Governed Training
-        with ResourceLease(resource_name="metal_compute", owner="nova-trainer", timeout=30.0):
+        # Step 3: Run Governed Training (preferring UDS Metal lease when supervisor is active)
+        from core.supervisor import DEFAULT_SOCKET_PATH, get_active_supervisor, metal_lease
+
+        if get_active_supervisor() is not None or DEFAULT_SOCKET_PATH.exists():
+            lease_cm = metal_lease(owner="nova-trainer", deadline_s=600.0, op_name="lora_train")
+        else:
+            lease_cm = ResourceLease(resource_name="metal_compute", owner="nova-trainer", timeout=30.0)
+
+        with lease_cm:
             adapter_path = self.output_dir / f"lora_step_{int(start_time)}"
             adapter_path.mkdir(parents=True, exist_ok=True)
 
