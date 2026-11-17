@@ -31,6 +31,25 @@ def resolve_model_choice(choice: str) -> Dict[str, Any]:
     return base
 
 
+def resolve_local_model_path(choice: str) -> str:
+    """Return a local model directory if weights exist in DeepClaw_Models, otherwise the repo ID/choice."""
+    clean = (choice or "").strip()
+    if not clean:
+        return clean
+    candidate = Path(clean).expanduser()
+    if candidate.is_dir():
+        return str(candidate)
+    safe_folder = clean.replace("/", "--")
+    local_dir = Path(config.MODELS_DIR).expanduser() / safe_folder
+    if local_dir.is_dir():
+        try:
+            if any(local_dir.iterdir()):
+                return str(local_dir)
+        except OSError:
+            pass
+    return clean
+
+
 def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict[str, Any]:
     resolved = resolve_model_choice(choice)
     selected_backend = (backend or resolved.get("backend") or config.MODEL_BACKEND).lower()
@@ -39,7 +58,15 @@ def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict
     available = float(metrics.get("avail_ram_mb", 0.0))
     backend_module = "mlx_vlm" if selected_backend == "embedded" else "mlx_lm" if selected_backend == "mlx" else None
     backend_available = backend_module is None or importlib.util.find_spec(backend_module) is not None
-    enough_memory = available >= required + config.RESERVE_RAM_MB if required else True
+    needed_mb = required + config.RESERVE_RAM_MB if required else 0.0
+    enough_memory = available >= needed_mb if required else True
+    reasons = []
+    if not backend_available:
+        reasons.append(f"backend package '{backend_module}' is not installed")
+    if not enough_memory:
+        reasons.append(
+            f"insufficient available RAM ({available:.0f} MB free+inactive < {needed_mb:.0f} MB required for {resolved['repo_id']})"
+        )
     return {
         "model_name": resolved["repo_id"],
         "family": resolved.get("family", "default"),
@@ -50,6 +77,7 @@ def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict
         "backend_available": backend_available,
         "enough_memory": enough_memory,
         "ok": backend_available and enough_memory,
+        "reason": "; ".join(reasons),
     }
 
 

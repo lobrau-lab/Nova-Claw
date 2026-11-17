@@ -534,10 +534,25 @@ class NovaVoiceAssistant:
 
         if not resume_task_id and config.MODEL_ROUTING_MODE == "auto":
             route = route_model(user_text, get_system_metrics())
-            from core.model_manager import resolve_model_choice, select_and_tune_model
+            from core.model_manager import check_model_requirements, resolve_model_choice, select_and_tune_model
+            current_model = getattr(self.residency, "model_name", "")
+            current_backend = getattr(self.residency, "backend", config.MODEL_BACKEND)
             target_repo = resolve_model_choice(route["model"])["repo_id"]
-            if target_repo != getattr(self.residency, "model_name", ""):
-                tuned = select_and_tune_model(route["model"], persist=False)
+            chosen_key: Optional[str] = None
+            if target_repo != current_model and check_model_requirements(route["model"])["ok"]:
+                chosen_key = route["model"]
+            elif current_model and not check_model_requirements(current_model, backend=current_backend)["ok"]:
+                # Current model cannot run (e.g., RAM too tight); fall back to smallest runnable catalog model.
+                candidates = sorted(
+                    config.MODEL_CATALOG.items(),
+                    key=lambda kv: int(kv[1].get("required_memory_mb", 0)),
+                )
+                for key, entry in candidates:
+                    if check_model_requirements(key, backend=entry.get("backend"))["ok"]:
+                        chosen_key = key
+                        break
+            if chosen_key:
+                tuned = select_and_tune_model(chosen_key, persist=False)
                 if hasattr(self.residency, "switch_model"):
                     self.residency.switch_model(tuned["model_name"], tuned["backend"])
                 else:

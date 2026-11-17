@@ -54,6 +54,7 @@ class ModelResidencyManager:
     ):
         self.model_name = model_name or os.getenv("NOVA_MODEL", config.DEFAULT_MODEL)
         self.backend = config.MODEL_BACKEND
+        self._last_load_error: Optional[str] = None
         # Embedded weights load on the first real inference, not when tools are inspected.
         if self.backend != "embedded":
             self._ensure_loaded()
@@ -131,31 +132,37 @@ class ModelResidencyManager:
             return False
 
     def _ensure_embedded_loaded(self) -> bool:
+        self._last_load_error = None
         if (
             ModelResidencyManager._model is not None
             and ModelResidencyManager._processor is not None
             and ModelResidencyManager._model_name == self.model_name
         ):
             return True
-        from core.model_manager import check_model_requirements
+        from core.model_manager import check_model_requirements, resolve_local_model_path
         requirements = check_model_requirements(self.model_name, backend="embedded")
         if not requirements["ok"]:
+            reason = requirements.get("reason") or f"model requirements not met for '{self.model_name}'"
+            self._last_load_error = reason
             print(f"⚠️ [Model Guard] Refusing '{self.model_name}': {requirements}")
             return False
-        print(f"⚡ [Embedded MLX] Loading '{self.model_name}' inside Nova...")
+        load_target = resolve_local_model_path(self.model_name)
+        print(f"⚡ [Embedded MLX] Loading '{load_target}' inside Nova...")
         start_t = time.time()
         try:
             from mlx_vlm import load
-            model, processor = load(self.model_name)
+            model, processor = load(load_target)
             ModelResidencyManager._model = model
             ModelResidencyManager._processor = processor
             ModelResidencyManager._model_name = self.model_name
             print(f"🟢 [Embedded MLX] Model ready ({time.time() - start_t:.2f}s).")
             return True
         except ImportError as exc:
-            print(f"⚠️ [Embedded MLX] mlx-vlm is unavailable in Nova's environment: {exc}")
+            self._last_load_error = f"mlx-vlm is unavailable in Nova's environment: {exc}"
+            print(f"⚠️ [Embedded MLX] {self._last_load_error}")
         except Exception as exc:
-            print(f"⚠️ [Embedded MLX] Could not load '{self.model_name}': {exc}")
+            self._last_load_error = f"could not load '{self.model_name}': {exc}"
+            print(f"⚠️ [Embedded MLX] {self._last_load_error}")
         return False
 
     def ensure_resident(self) -> bool:
@@ -181,7 +188,18 @@ class ModelResidencyManager:
         if self.backend == "omlx":
             return self._chat_omlx(messages, tools, max_tokens, temperature)
         if self.backend == "embedded":
-            return self._chat_embedded(messages, tools, max_tokens, temperature)
+            try:
+                return self._chat_embedded(messages, tools, max_tokens, temperature)
+            except RuntimeError:
+                omlx_model = self._probe_omlx_model()
+                if omlx_model:
+                    prev_model = self.model_name
+                    try:
+                        self.model_name = omlx_model
+                        return self._chat_omlx(messages, tools, max_tokens, temperature)
+                    finally:
+                        self.model_name = prev_model
+                raise
 
         self._ensure_loaded()
 
@@ -321,6 +339,27 @@ class ModelResidencyManager:
             "duration_sec": round(dur, 2),
         }
 
+    def _probe_omlx_model(self) -> Optional[str]:
+        """Return an available oMLX model ID if a local oMLX server is reachable, else None."""
+        try:
+            req = urllib.request.Request(
+                f"{config.OMLX_URL}/v1/models",
+                headers={
+                    **({"Authorization": f"Bearer {config.OMLX_API_KEY}"} if config.OMLX_API_KEY else {}),
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=0.5) as resp:
+                payload = json.loads(resp.read().decode("utf-8")) or {}
+            models = [m.get("id") for m in payload.get("data", []) if isinstance(m, dict) and m.get("id")]
+            if not models:
+                return None
+            if self.model_name in models:
+                return self.model_name
+            return models[0]
+        except Exception:
+            return None
+
     def _chat_embedded(
         self,
         messages: List[Dict[str, Any]],
@@ -330,7 +369,8 @@ class ModelResidencyManager:
     ) -> Dict[str, Any]:
         """Run MLX-VLM directly in this process; no model server is used."""
         if not self._ensure_embedded_loaded():
-            raise RuntimeError("embedded MLX runtime is unavailable")
+            detail = getattr(self, "_last_load_error", None) or "embedded MLX runtime is unavailable"
+            raise RuntimeError(detail)
 
         from mlx_vlm import stream_generate
         from mlx_vlm.prompt_utils import apply_chat_template
