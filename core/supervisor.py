@@ -232,10 +232,29 @@ class ResourceLeaseError(Exception):
     pass
 
 
+class ResourceLeaseUnavailable(ResourceLeaseError):
+    """Raised when the supervisor UDS is unreachable or terminates mid-wait."""
+
+
+class ResourceLeaseInterrupted(ResourceLeaseError):
+    """Raised when a caller cancels while waiting for the Metal lease."""
+
+
 class ResourceLeaseBusy(ResourceLeaseError):
     def __init__(self, response: Dict[str, Any]):
         self.response = response
         super().__init__(f"Metal lease busy: {response}")
+
+
+class ResourceLeaseTimeout(ResourceLeaseBusy):
+    """Raised when wait_timeout expires while the supervisor is healthy and busy."""
+
+    def __init__(self, response: Dict[str, Any], wait_timeout: float):
+        self.response = response
+        self.wait_timeout = wait_timeout
+        ResourceLeaseError.__init__(
+            self, f"Metal lease wait timed out after {wait_timeout:.2f}s: {response}"
+        )
 
 
 @dataclass
@@ -275,6 +294,7 @@ class MetalLeaseSupervisor:
         self._state = LeaseState.AVAILABLE
         self._grant: Optional[Grant] = None
         self._grants: List[Grant] = []
+        self._waiters: List[Tuple[int, str, float]] = []
         self._recover_grant: Optional[Grant] = None
         self._drain_until = 0.0
         self._lock_handle: Optional[Any] = None
@@ -299,16 +319,50 @@ class MetalLeaseSupervisor:
                 f"Another supervisor already owns {self.lock_path}"
             ) from exc
 
-        if self.socket_path.exists() and not self._socket_is_live():
-            # Stale socket from a previous run: safe to unlink.
+        try:
+            self._lock_handle.seek(0)
+            self._lock_handle.truncate()
+            self._lock_handle.write(f"{os.getpid()}\n")
+            self._lock_handle.flush()
+        except OSError:
+            pass
+
+        if self.socket_path.exists():
+            if self._socket_is_live():
+                try:
+                    fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                self._lock_handle.close()
+                self._lock_handle = None
+                raise ResourceLeaseError(
+                    f"Live supervisor already listening on {self.socket_path}"
+                )
             try:
                 self.socket_path.unlink()
             except OSError:
                 pass
 
+        tmp_sock = self.socket_path.with_name(f".{self.socket_path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_sock.unlink(missing_ok=True)
+        except OSError:
+            pass
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(self.socket_path))
-        server.listen(16)
+        try:
+            server.bind(str(tmp_sock))
+            server.listen(16)
+            os.replace(str(tmp_sock), str(self.socket_path))
+        except Exception:
+            try:
+                server.close()
+            except OSError:
+                pass
+            try:
+                tmp_sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         self._server_sock = server
         self.owns_socket = True
         self._stop.clear()
@@ -484,6 +538,22 @@ class MetalLeaseSupervisor:
             return self._heartbeat(peer_pid, payload)
         return {"ok": False, "error": "UNKNOWN_OP", "op": op}
 
+    def _prune_waiters_locked(self, now: float) -> None:
+        self._waiters = [
+            (wpid, wid, exp)
+            for (wpid, wid, exp) in self._waiters
+            if exp > now and self._pid_alive(wpid)
+        ]
+
+    def _enqueue_waiter_locked(self, pid: int, waiter_id: str, now: float) -> int:
+        ttl = now + 1.5
+        for idx, (wpid, wid, _exp) in enumerate(self._waiters):
+            if wid == waiter_id:
+                self._waiters[idx] = (wpid, wid, ttl)
+                return idx
+        self._waiters.append((pid, waiter_id, ttl))
+        return len(self._waiters) - 1
+
     def _acquire(self, peer_pid: Optional[int], payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             deadline_s = max(0.05, float(payload.get("deadline_s", 30.0)))
@@ -492,19 +562,32 @@ class MetalLeaseSupervisor:
         declared = int(payload.get("pid") or 0)
         owner = str(payload.get("owner") or f"pid-{peer_pid or declared}")
         op_name = str(payload.get("op_name") or "gpu_step")
+        waiter_id = str(payload.get("waiter_id") or "")
+        enqueue = bool(payload.get("enqueue", False)) and bool(waiter_id)
         with self._cond:
-            if self._state == LeaseState.DRAINING and time.time() >= self._drain_until:
+            now = time.time()
+            if self._state == LeaseState.DRAINING and now >= self._drain_until:
                 self._finish_drain_locked()
             if self._state == LeaseState.DEGRADED:
                 return {"ok": False, "state": self._state.value, "error": "DEGRADED"}
-            if self._state != LeaseState.AVAILABLE:
-                return {"ok": False, "state": self._state.value, "error": "BUSY"}
             if peer_pid and declared and peer_pid != declared:
                 return {"ok": False, "state": self._state.value, "error": "PID_MISMATCH"}
             pid = peer_pid or declared
             if not pid or not self._pid_alive(pid):
                 return {"ok": False, "state": self._state.value, "error": "WORKER_GONE"}
-            now = time.time()
+
+            self._prune_waiters_locked(now)
+            if self._state != LeaseState.AVAILABLE:
+                pos = self._enqueue_waiter_locked(pid, waiter_id, now) if enqueue else None
+                return {"ok": False, "state": self._state.value, "error": "BUSY", "queue_pos": pos}
+
+            if self._waiters and self._waiters[0][1] != waiter_id:
+                pos = self._enqueue_waiter_locked(pid, waiter_id, now) if enqueue else None
+                return {"ok": False, "state": self._state.value, "error": "BUSY", "queue_pos": pos}
+
+            if self._waiters and self._waiters[0][1] == waiter_id:
+                self._waiters.pop(0)
+
             grant = Grant(
                 pid=pid,
                 owner=owner,
@@ -556,6 +639,8 @@ class MetalLeaseSupervisor:
 
     def _on_disconnect(self, peer_pid: Optional[int]) -> None:
         with self._cond:
+            if peer_pid is not None and self._waiters:
+                self._waiters = [w for w in self._waiters if w[0] != peer_pid]
             grant = self._grant
             if grant and (peer_pid is None or grant.pid == peer_pid):
                 grant.peer_gone = True
@@ -1038,22 +1123,42 @@ class LeaseSession:
     def connect(self) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(5.0)
-        sock.connect(str(self.socket_path))
+        try:
+            sock.connect(str(self.socket_path))
+        except OSError as exc:
+            sock.close()
+            raise ResourceLeaseUnavailable(
+                f"Cannot connect to supervisor socket {self.socket_path}: {exc}"
+            ) from exc
         self._sock = sock
         self._reader = sock.makefile("r", encoding="utf-8")
 
     def _roundtrip(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self._sock is None or self._reader is None:
-            raise ResourceLeaseError("lease session is not connected")
-        self._sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        line = self._reader.readline()
+            raise ResourceLeaseUnavailable("lease session is not connected")
+        try:
+            self._sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            line = self._reader.readline()
+        except OSError as exc:
+            raise ResourceLeaseUnavailable(f"supervisor IPC error: {exc}") from exc
         if not line:
-            raise ResourceLeaseError("supervisor closed the lease connection")
-        return json.loads(line)
+            raise ResourceLeaseUnavailable("supervisor closed the lease connection")
+        try:
+            return json.loads(line)
+        except ValueError as exc:
+            raise ResourceLeaseUnavailable(f"invalid supervisor response: {exc}") from exc
 
-    def acquire(self, wait_timeout: float = 0.0) -> Dict[str, Any]:
-        deadline = time.monotonic() + max(0.0, float(wait_timeout))
+    def acquire(
+        self,
+        wait_timeout: float = 0.0,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        wait_s = max(0.0, float(wait_timeout))
+        deadline = time.monotonic() + wait_s
+        waiter_id = f"{self.pid}:{uuid.uuid4().hex[:8]}" if wait_s > 0 else ""
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ResourceLeaseInterrupted("Metal lease wait canceled")
             response = self._roundtrip(
                 {
                     "op": "acquire",
@@ -1061,17 +1166,23 @@ class LeaseSession:
                     "owner": self.owner,
                     "deadline_s": self.deadline_s,
                     "op_name": self.op_name,
+                    "waiter_id": waiter_id,
+                    "enqueue": wait_s > 0,
                 }
             )
             if response.get("ok"):
                 self.token = str(response.get("token") or "")
                 return response
-            if (
-                wait_timeout > 0
-                and response.get("error") == "BUSY"
-                and time.monotonic() < deadline
-            ):
-                time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+            if wait_s > 0 and response.get("error") == "BUSY":
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ResourceLeaseTimeout(response, wait_s)
+                step = min(0.05, max(0.005, remaining))
+                if cancel_event is not None:
+                    if cancel_event.wait(step):
+                        raise ResourceLeaseInterrupted("Metal lease wait canceled")
+                else:
+                    time.sleep(step)
                 continue
             raise ResourceLeaseBusy(response)
 
@@ -1149,17 +1260,24 @@ def metal_lease(
     owner: str = "mlx-worker",
     deadline_s: float = 60.0,
     op_name: str = "gpu_step",
-    wait_timeout: float = 5.0,
+    wait_timeout: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
 ):
     """Context manager granting the lease for one GPU operation."""
     from contextlib import contextmanager
+
+    effective_wait = (
+        float(getattr(config, "METAL_LEASE_WAIT_SECONDS", 5.0))
+        if wait_timeout is None
+        else max(0.0, float(wait_timeout))
+    )
 
     @contextmanager
     def _ctx():
         session = LeaseSession(socket_path, owner=owner, deadline_s=deadline_s, op_name=op_name)
         granted = False
         try:
-            session.acquire(wait_timeout=wait_timeout)
+            session.acquire(wait_timeout=effective_wait, cancel_event=cancel_event)
             granted = True
             yield session
         finally:

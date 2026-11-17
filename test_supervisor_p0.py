@@ -553,6 +553,137 @@ class SupervisorGateTests(unittest.TestCase):
             pass
         self.assertEqual(len(self.sup.lease.grant_history()), 2)
 
+    # -- additional multi-process & startup reliability tests ---------------
+
+    def test_reliability_1_two_simultaneous_mlx_processes_fifo_serialized(self):
+        waiter_code = _PREAMBLE + """
+from core.supervisor import metal_lease
+with metal_lease(SOCK, owner=sys.argv[3], deadline_s=10.0, wait_timeout=8.0):
+    t_in = time.time()
+    time.sleep(float(sys.argv[4]))
+    t_out = time.time()
+print(json.dumps({"owner": sys.argv[3], "in": t_in, "out": t_out}), flush=True)
+"""
+        p1 = spawn_worker(waiter_code, self.sup.lease.socket_path, "proc-1", 0.5)
+        p2 = spawn_worker(waiter_code, self.sup.lease.socket_path, "proc-2", 0.3)
+        out1, _ = p1.communicate(timeout=15)
+        out2, _ = p2.communicate(timeout=15)
+        self.assertEqual(p1.returncode, 0, out1)
+        self.assertEqual(p2.returncode, 0, out2)
+        r1 = json.loads(out1.strip().splitlines()[-1])
+        r2 = json.loads(out2.strip().splitlines()[-1])
+        first, second = sorted([r1, r2], key=lambda r: r["in"])
+        self.assertGreaterEqual(second["in"], first["out"] - 0.02)
+
+    def test_reliability_2_wait_timeout_distinguished_from_supervisor_failure(self):
+        from core.supervisor import (
+            ResourceLeaseInterrupted,
+            ResourceLeaseTimeout,
+            ResourceLeaseUnavailable,
+            metal_lease,
+        )
+
+        holder = self._spawn_and_wait_grant(_HOLD_WORKER, 1.5, "long-gen")
+        try:
+            with self.assertRaises(ResourceLeaseTimeout):
+                with metal_lease(self.sup.lease.socket_path, owner="impatient", wait_timeout=0.3):
+                    pass
+
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(ResourceLeaseInterrupted):
+                with metal_lease(
+                    self.sup.lease.socket_path,
+                    owner="canceled",
+                    wait_timeout=5.0,
+                    cancel_event=cancel,
+                ):
+                    pass
+        finally:
+            holder.wait(timeout=10)
+            if holder.stdout is not None:
+                holder.stdout.close()
+
+        with self.assertRaises(ResourceLeaseUnavailable):
+            with metal_lease(self.root / "missing.sock", owner="orphan", wait_timeout=0.5):
+                pass
+
+    def test_reliability_3_first_terminates_normally_while_second_waits(self):
+        waiter_code = _PREAMBLE + """
+from core.supervisor import metal_lease
+with metal_lease(SOCK, owner="waiter", deadline_s=10.0, wait_timeout=6.0):
+    print(json.dumps({"event": "waiter_acquired", "t": time.time()}), flush=True)
+"""
+        holder = self._spawn_and_wait_grant(_HOLD_WORKER, 0.8, "normal-holder")
+        waiter = spawn_worker(waiter_code, self.sup.lease.socket_path)
+        w_out, _ = waiter.communicate(timeout=15)
+        self.assertEqual(waiter.returncode, 0, w_out)
+        self.assertIn("waiter_acquired", w_out)
+        holder.wait(timeout=10)
+        if holder.stdout is not None:
+            holder.stdout.close()
+
+    def test_reliability_4_first_sigkilled_while_second_waits(self):
+        waiter_code = _PREAMBLE + """
+from core.supervisor import metal_lease
+with metal_lease(SOCK, owner="waiter-after-kill", deadline_s=10.0, wait_timeout=8.0):
+    print(json.dumps({"event": "acquired_after_kill", "t": time.time()}), flush=True)
+"""
+        holder = self._spawn_and_wait_grant(_HANG_WORKER, 30.0)
+        waiter = spawn_worker(waiter_code, self.sup.lease.socket_path)
+        time.sleep(0.3)
+        os.kill(holder.pid, signal.SIGKILL)
+        self._close_worker(holder)
+
+        w_out, _ = waiter.communicate(timeout=15)
+        self.assertEqual(waiter.returncode, 0, w_out)
+        self.assertIn("acquired_after_kill", w_out)
+
+    def test_reliability_5_concurrent_supervisor_startup_only_one_wins(self):
+        from core.supervisor import ResourceLeaseError
+
+        sock = self.root / "race.sock"
+        db = self.root / "race.db"
+        barrier = threading.Barrier(2)
+        winners, errors = [], []
+
+        def start_one():
+            barrier.wait()
+            try:
+                s = Supervisor(db_path=db, socket_path=sock)
+                winners.append(s)
+            except ResourceLeaseError as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=start_one)
+        t2 = threading.Thread(target=start_one)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        for w in winners:
+            self.addCleanup(w.stop)
+
+        self.assertEqual(len(winners), 1, f"expected 1 winner, got {len(winners)}")
+        self.assertEqual(len(errors), 1, f"expected 1 failure, got {len(errors)}")
+        self.assertTrue(sock.exists())
+        status = uds_request(sock, {"op": "status"})
+        self.assertTrue(status["ok"])
+
+    def test_reliability_6_stale_recovery_never_unlinks_live_supervisor_socket(self):
+        from core.supervisor import ResourceLeaseError
+
+        with self.assertRaises(ResourceLeaseError):
+            Supervisor(
+                db_path=self.root / "cas2.db",
+                socket_path=self.sup.lease.socket_path,
+            )
+
+        self.assertTrue(self.sup.lease.socket_path.exists())
+        status = uds_request(self.sup.lease.socket_path, {"op": "status"})
+        self.assertTrue(status["ok"])
+        self.assertEqual(status["state"], "AVAILABLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

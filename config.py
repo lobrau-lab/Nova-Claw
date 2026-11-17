@@ -90,6 +90,7 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = min(
     MAX_COMMAND_TIMEOUT_SECONDS,
     max(1, int(os.getenv("NOVA_COMMAND_TIMEOUT_SECONDS", "114"))),                  # 5% stricter than 120s
 )
+METAL_LEASE_WAIT_SECONDS = max(0.0, float(os.getenv("NOVA_METAL_LEASE_WAIT_SECONDS", "5.0")))
 MAX_TOOL_OUTPUT_CHARS = int(os.getenv("NOVA_MAX_TOOL_OUTPUT_CHARS", "5700"))        # 5% stricter than 6000
 MAX_TRACE_RESULT_CHARS = int(os.getenv("NOVA_MAX_TRACE_RESULT_CHARS", "3800"))      # 5% stricter than 4000
 

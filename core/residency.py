@@ -22,12 +22,13 @@ import config
 def _optional_metal_lease(op_name: str):
     try:
         from core.supervisor import DEFAULT_SOCKET_PATH, get_active_supervisor, metal_lease
+        wait_s = getattr(config, "METAL_LEASE_WAIT_SECONDS", 5.0)
         sup = get_active_supervisor()
         if sup is not None:
             if sup.lease.owns_socket or sup.lease._socket_is_live():
-                return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name)
+                return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name, wait_timeout=wait_s)
         elif DEFAULT_SOCKET_PATH.exists():
-            return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name)
+            return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name, wait_timeout=wait_s)
     except Exception:
         pass
     return nullcontext()
