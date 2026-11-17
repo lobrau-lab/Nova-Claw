@@ -544,6 +544,15 @@ class SupervisorGateTests(unittest.TestCase):
         hits = store.search_memories("actor routed")
         self.assertEqual(len(hits), 1)
 
+    def test_consecutive_metal_lease_acquisitions_succeed(self):
+        from core.supervisor import metal_lease
+
+        with metal_lease(self.sup.lease.socket_path, owner="step-1"):
+            pass
+        with metal_lease(self.sup.lease.socket_path, owner="step-2"):
+            pass
+        self.assertEqual(len(self.sup.lease.grant_history()), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

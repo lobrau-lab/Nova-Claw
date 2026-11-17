@@ -22,7 +22,11 @@ import config
 def _optional_metal_lease(op_name: str):
     try:
         from core.supervisor import DEFAULT_SOCKET_PATH, get_active_supervisor, metal_lease
-        if get_active_supervisor() is not None or DEFAULT_SOCKET_PATH.exists():
+        sup = get_active_supervisor()
+        if sup is not None:
+            if sup.lease.owns_socket or sup.lease._socket_is_live():
+                return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name)
+        elif DEFAULT_SOCKET_PATH.exists():
             return metal_lease(owner="mlx-inference", deadline_s=120.0, op_name=op_name)
     except Exception:
         pass

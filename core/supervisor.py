@@ -493,6 +493,8 @@ class MetalLeaseSupervisor:
         owner = str(payload.get("owner") or f"pid-{peer_pid or declared}")
         op_name = str(payload.get("op_name") or "gpu_step")
         with self._cond:
+            if self._state == LeaseState.DRAINING and time.time() >= self._drain_until:
+                self._finish_drain_locked()
             if self._state == LeaseState.DEGRADED:
                 return {"ok": False, "state": self._state.value, "error": "DEGRADED"}
             if self._state != LeaseState.AVAILABLE:
@@ -1049,20 +1051,29 @@ class LeaseSession:
             raise ResourceLeaseError("supervisor closed the lease connection")
         return json.loads(line)
 
-    def acquire(self) -> Dict[str, Any]:
-        response = self._roundtrip(
-            {
-                "op": "acquire",
-                "pid": self.pid,
-                "owner": self.owner,
-                "deadline_s": self.deadline_s,
-                "op_name": self.op_name,
-            }
-        )
-        if not response.get("ok"):
+    def acquire(self, wait_timeout: float = 0.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + max(0.0, float(wait_timeout))
+        while True:
+            response = self._roundtrip(
+                {
+                    "op": "acquire",
+                    "pid": self.pid,
+                    "owner": self.owner,
+                    "deadline_s": self.deadline_s,
+                    "op_name": self.op_name,
+                }
+            )
+            if response.get("ok"):
+                self.token = str(response.get("token") or "")
+                return response
+            if (
+                wait_timeout > 0
+                and response.get("error") == "BUSY"
+                and time.monotonic() < deadline
+            ):
+                time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+                continue
             raise ResourceLeaseBusy(response)
-        self.token = str(response.get("token") or "")
-        return response
 
     def heartbeat(self) -> Dict[str, Any]:
         return self._roundtrip(
@@ -1138,6 +1149,7 @@ def metal_lease(
     owner: str = "mlx-worker",
     deadline_s: float = 60.0,
     op_name: str = "gpu_step",
+    wait_timeout: float = 5.0,
 ):
     """Context manager granting the lease for one GPU operation."""
     from contextlib import contextmanager
@@ -1147,7 +1159,7 @@ def metal_lease(
         session = LeaseSession(socket_path, owner=owner, deadline_s=deadline_s, op_name=op_name)
         granted = False
         try:
-            session.acquire()
+            session.acquire(wait_timeout=wait_timeout)
             granted = True
             yield session
         finally:
