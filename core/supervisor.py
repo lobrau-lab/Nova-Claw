@@ -650,10 +650,10 @@ class MetalLeaseSupervisor:
 
     def _on_disconnect(self, peer_pid: Optional[int]) -> None:
         with self._cond:
-            if peer_pid is not None and self._waiters:
+            if peer_pid is not None and peer_pid != os.getpid() and self._waiters:
                 self._waiters = [w for w in self._waiters if w[0] != peer_pid]
             grant = self._grant
-            if grant and (peer_pid is None or grant.pid == peer_pid):
+            if grant and grant.pid != os.getpid() and (peer_pid is None or grant.pid == peer_pid):
                 grant.peer_gone = True
 
     def _monitor_loop(self) -> None:
@@ -688,16 +688,17 @@ class MetalLeaseSupervisor:
 
     def _recover(self, grant: Grant) -> None:
         """SIGKILL + waitpid() + 100 ms IOGPU settle cooldown; never wedge permanently."""
-        try:
-            self._kill_fn(grant.pid)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            pass
-        try:
-            self._reap_fn(grant.pid)
-        except Exception:
-            pass
+        if grant.pid != os.getpid():
+            try:
+                self._kill_fn(grant.pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                pass
+            try:
+                self._reap_fn(grant.pid)
+            except Exception:
+                pass
         time.sleep(0.1)  # IOGPU settle cooldown
         with self._cond:
             grant.recovered_at = time.time()
@@ -1329,11 +1330,11 @@ class Supervisor:
         self.lease = MetalLeaseSupervisor(
             socket_path=socket_path, memory_pressure_fn=memory_pressure_fn
         )
+        if auto_start:
+            self.start()
         self.writer = SqliteWriterActor(db_path=db_path)
         self.memory = CASMemoryStore(self.writer, vector_dim=vector_dim)
         self.cache = CapabilityCache()
-        if auto_start:
-            self.start()
 
     def start(self) -> "Supervisor":
         self.lease.start()

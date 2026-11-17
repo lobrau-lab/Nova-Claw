@@ -693,7 +693,7 @@ with metal_lease(SOCK, owner="waiter-after-kill", deadline_s=10.0, wait_timeout=
         self.assertTrue(wait_for(lambda: self.sup.lease.state == LeaseState.AVAILABLE, timeout=3.0))
 
     def test_invariant_expired_waiter_loses_fifo_position_and_cannot_jump_queue(self):
-        self.sup.lease.waiter_ttl_s = 0.2
+        self.sup.lease.waiter_ttl_s = 0.4
         resp1 = uds_request(
             self.sup.lease.socket_path,
             {"op": "acquire", "pid": os.getpid(), "owner": "holder", "deadline_s": 5.0},
@@ -706,7 +706,7 @@ with metal_lease(SOCK, owner="waiter-after-kill", deadline_s=10.0, wait_timeout=
             {"op": "acquire", "pid": os.getpid(), "owner": "w1", "waiter_id": "w1", "enqueue": True},
         )
         self.assertFalse(w1["ok"])
-        time.sleep(0.25)
+        time.sleep(0.45)
 
         # Waiter 2 enqueues -> Waiter 1 was pruned, so Waiter 2 is queue_pos 0.
         w2 = uds_request(
@@ -776,7 +776,8 @@ with metal_lease(SOCK, owner="waiter-after-kill", deadline_s=10.0, wait_timeout=
         with metal_lease(self.sup.lease.socket_path, owner="gen-1"):
             self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
 
-        # Between generations (e.g. during an external tool), another process can use Metal.
+        # Wait for drain cooldown to finish, then another process can use Metal between generations.
+        self.assertTrue(wait_for(lambda: self.sup.lease.state == LeaseState.AVAILABLE, timeout=2.0))
         other = self._spawn_and_wait_grant(_HOLD_WORKER, 0.25, "other-agent")
         other.wait(timeout=10)
         if other.stdout is not None:
