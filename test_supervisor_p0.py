@@ -785,6 +785,154 @@ with metal_lease(SOCK, owner="waiter-after-kill", deadline_s=10.0, wait_timeout=
         with metal_lease(self.sup.lease.socket_path, owner="gen-2"):
             self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
 
+    # -- compatibility & concurrency verification (7 tests) -----------------
+
+    def test_compat_1_legacy_client_acquires_and_releases_without_lease_id(self):
+        acq = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "legacy-client", "deadline_s": 5.0},
+        )
+        self.assertTrue(acq["ok"])
+        rel = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "release", "pid": os.getpid(), "token": acq["token"]},
+        )
+        self.assertTrue(rel["ok"])
+        self.assertTrue(wait_for(lambda: self.sup.lease.state == LeaseState.AVAILABLE, timeout=3.0))
+
+    def test_compat_2_new_client_rejects_mismatched_lease_id(self):
+        acq = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "strict-client", "deadline_s": 5.0},
+        )
+        self.assertTrue(acq["ok"])
+        bad = uds_request(
+            self.sup.lease.socket_path,
+            {
+                "op": "release",
+                "pid": os.getpid(),
+                "token": acq["token"],
+                "lease_id": "wrong-lease-id",
+            },
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "NOT_OWNER")
+        self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+
+    def test_compat_3_new_client_rejects_mismatched_token(self):
+        acq = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "strict-client", "deadline_s": 5.0},
+        )
+        self.assertTrue(acq["ok"])
+        bad = uds_request(
+            self.sup.lease.socket_path,
+            {
+                "op": "release",
+                "pid": os.getpid(),
+                "token": "wrong-token",
+                "lease_id": acq["lease_id"],
+            },
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "NOT_OWNER")
+        self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+
+    def test_compat_4_expired_waiter_reenters_at_fifo_tail(self):
+        self.sup.lease.waiter_ttl_s = 0.2
+        acq = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "holder", "deadline_s": 5.0},
+        )
+        self.assertTrue(acq["ok"])
+
+        uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w1", "waiter_id": "w1", "enqueue": True},
+        )
+        time.sleep(0.25)
+
+        w2 = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w2", "waiter_id": "w2", "enqueue": True},
+        )
+        w3 = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w3", "waiter_id": "w3", "enqueue": True},
+        )
+        w1_reenter = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w1", "waiter_id": "w1", "enqueue": True},
+        )
+        self.assertEqual(w2["queue_pos"], 0)
+        self.assertEqual(w3["queue_pos"], 1)
+        self.assertEqual(w1_reenter["queue_pos"], 2)
+
+    def test_compat_5_active_waiter_never_expires_during_normal_polling(self):
+        self.sup.lease.waiter_ttl_s = 0.25
+        holder = self._spawn_and_wait_grant(_HOLD_WORKER, 0.7, "holder")
+        waiter_code = _PREAMBLE + """
+from core.supervisor import metal_lease
+with metal_lease(SOCK, owner="active-waiter", deadline_s=10.0, wait_timeout=5.0):
+    print(json.dumps({"event": "active_waiter_won", "t": time.time()}), flush=True)
+"""
+        waiter = spawn_worker(waiter_code, self.sup.lease.socket_path)
+        time.sleep(0.4)  # longer than waiter_ttl_s=0.25s; active 50ms polling must keep it alive
+        # A newcomer enqueuing later must sit behind active-waiter.
+        late = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "latecomer", "waiter_id": "late", "enqueue": True},
+        )
+        self.assertEqual(late["queue_pos"], 1)
+
+        w_out, _ = waiter.communicate(timeout=10)
+        self.assertEqual(waiter.returncode, 0, w_out)
+        self.assertIn("active_waiter_won", w_out)
+        holder.wait(timeout=10)
+        if holder.stdout is not None:
+            holder.stdout.close()
+
+    def test_compat_6_stalled_waiter_cannot_release_another_clients_lease(self):
+        acq = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "real-owner", "deadline_s": 5.0},
+        )
+        self.assertTrue(acq["ok"])
+        stalled_rel = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "release", "pid": os.getpid(), "token": "", "lease_id": acq["lease_id"]},
+        )
+        self.assertFalse(stalled_rel["ok"])
+        self.assertEqual(stalled_rel["error"], "NOT_OWNER")
+        self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+        self.assertEqual(self.sup.lease.active_owner, "real-owner")
+
+    def test_compat_7_concurrent_requests_never_receive_same_active_grant(self):
+        barrier = threading.Barrier(8)
+        responses: list = []
+        lock = threading.Lock()
+
+        def try_acquire(idx: int):
+            barrier.wait()
+            resp = uds_request(
+                self.sup.lease.socket_path,
+                {"op": "acquire", "pid": os.getpid(), "owner": f"racer-{idx}", "deadline_s": 5.0},
+            )
+            with lock:
+                responses.append(resp)
+
+        threads = [threading.Thread(target=try_acquire, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        winners = [r for r in responses if r.get("ok")]
+        losers = [r for r in responses if not r.get("ok")]
+        self.assertEqual(len(winners), 1, responses)
+        self.assertEqual(len(losers), 7, responses)
+        self.assertTrue(all(r.get("error") == "BUSY" for r in losers))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
