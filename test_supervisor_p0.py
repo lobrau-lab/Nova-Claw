@@ -684,6 +684,107 @@ with metal_lease(SOCK, owner="waiter-after-kill", deadline_s=10.0, wait_timeout=
         self.assertTrue(status["ok"])
         self.assertEqual(status["state"], "AVAILABLE")
 
+    def test_invariant_monotonic_clock_immune_to_wall_clock_jump(self):
+        from core.supervisor import metal_lease
+
+        with patch("core.supervisor.time.time", side_effect=[1000.0, 500000.0, 100.0, 500000.0]):
+            with metal_lease(self.sup.lease.socket_path, owner="wall-jump", deadline_s=2.0):
+                self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+        self.assertTrue(wait_for(lambda: self.sup.lease.state == LeaseState.AVAILABLE, timeout=3.0))
+
+    def test_invariant_expired_waiter_loses_fifo_position_and_cannot_jump_queue(self):
+        self.sup.lease.waiter_ttl_s = 0.2
+        resp1 = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "holder", "deadline_s": 5.0},
+        )
+        self.assertTrue(resp1["ok"])
+
+        # Waiter 1 enqueues, then pauses past waiter_ttl_s so it expires.
+        w1 = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w1", "waiter_id": "w1", "enqueue": True},
+        )
+        self.assertFalse(w1["ok"])
+        time.sleep(0.25)
+
+        # Waiter 2 enqueues -> Waiter 1 was pruned, so Waiter 2 is queue_pos 0.
+        w2 = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w2", "waiter_id": "w2", "enqueue": True},
+        )
+        self.assertEqual(w2["queue_pos"], 0)
+
+        # Delayed Waiter 1 polls again -> goes to the back (queue_pos 1), never ahead of Waiter 2.
+        w1_late = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w1", "waiter_id": "w1", "enqueue": True},
+        )
+        self.assertEqual(w1_late["queue_pos"], 1)
+
+        uds_request(
+            self.sup.lease.socket_path,
+            {"op": "release", "pid": os.getpid(), "token": resp1["token"], "lease_id": resp1["lease_id"]},
+        )
+        self.assertTrue(wait_for(lambda: self.sup.lease.state == LeaseState.AVAILABLE, timeout=3.0))
+
+        # Waiter 1 cannot steal ahead of Waiter 2 when lease becomes AVAILABLE.
+        w1_steal = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w1", "waiter_id": "w1", "enqueue": True},
+        )
+        self.assertFalse(w1_steal["ok"])
+        w2_win = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "w2", "waiter_id": "w2", "enqueue": True},
+        )
+        self.assertTrue(w2_win["ok"])
+
+    def test_invariant_stale_holder_cannot_release_reassigned_lease(self):
+        # Holder 1 acquires with short deadline, expires and is recovered.
+        h1 = self._spawn_and_wait_grant(_HANG_WORKER, 0.3)
+        self.assertTrue(wait_for(lambda: self.sup.lease.state == LeaseState.AVAILABLE, timeout=6.0))
+        self._close_worker(h1)
+        old_grant = self.sup.lease.grant_history()[0]
+
+        # Holder 2 acquires new lease.
+        h2 = uds_request(
+            self.sup.lease.socket_path,
+            {"op": "acquire", "pid": os.getpid(), "owner": "holder-2", "deadline_s": 10.0},
+        )
+        self.assertTrue(h2["ok"])
+        self.assertNotEqual(h2["lease_id"], old_grant.lease_id)
+
+        # Stale release using Holder 1's token/lease_id is rejected and leaves Holder 2 intact.
+        stale = uds_request(
+            self.sup.lease.socket_path,
+            {
+                "op": "release",
+                "pid": os.getpid(),
+                "token": old_grant.token,
+                "lease_id": old_grant.lease_id,
+            },
+        )
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["error"], "NOT_OWNER")
+        self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+        self.assertEqual(self.sup.lease.active_owner, "holder-2")
+
+    def test_invariant_generation_scoped_lease_yields_during_external_tool(self):
+        from core.supervisor import metal_lease
+
+        with metal_lease(self.sup.lease.socket_path, owner="gen-1"):
+            self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+
+        # Between generations (e.g. during an external tool), another process can use Metal.
+        other = self._spawn_and_wait_grant(_HOLD_WORKER, 0.25, "other-agent")
+        other.wait(timeout=10)
+        if other.stdout is not None:
+            other.stdout.close()
+
+        with metal_lease(self.sup.lease.socket_path, owner="gen-2"):
+            self.assertEqual(self.sup.lease.state, LeaseState.GRANTED)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -265,6 +265,8 @@ class Grant:
     granted_at: float
     expires_at: float
     op_name: str
+    lease_id: str = ""
+    granted_mono: float = 0.0
     released_at: Optional[float] = None
     recovered_at: Optional[float] = None
     peer_gone: bool = False
@@ -278,6 +280,7 @@ class MetalLeaseSupervisor:
         socket_path: Optional[Path] = None,
         monitor_interval: float = 0.25,
         drain_seconds: float = 0.1,
+        waiter_ttl_s: float = 1.5,
         memory_pressure_fn: Optional[Callable[[], bool]] = None,
         kill_fn: Optional[Callable[[int], None]] = None,
         reap_fn: Optional[Callable[[int], bool]] = None,
@@ -286,6 +289,7 @@ class MetalLeaseSupervisor:
         self.lock_path = Path(f"{self.socket_path}.lock")
         self.monitor_interval = max(0.05, float(monitor_interval))
         self.drain_seconds = max(0.0, float(drain_seconds))
+        self.waiter_ttl_s = max(0.05, float(waiter_ttl_s))
         self._memory_pressure_fn = memory_pressure_fn or _default_memory_pressure
         self._kill_fn = kill_fn or (lambda pid: os.kill(pid, signal.SIGKILL))
         self._reap_fn = reap_fn or _default_reap
@@ -538,15 +542,15 @@ class MetalLeaseSupervisor:
             return self._heartbeat(peer_pid, payload)
         return {"ok": False, "error": "UNKNOWN_OP", "op": op}
 
-    def _prune_waiters_locked(self, now: float) -> None:
+    def _prune_waiters_locked(self, now_mono: float) -> None:
         self._waiters = [
             (wpid, wid, exp)
             for (wpid, wid, exp) in self._waiters
-            if exp > now and self._pid_alive(wpid)
+            if exp > now_mono and self._pid_alive(wpid)
         ]
 
-    def _enqueue_waiter_locked(self, pid: int, waiter_id: str, now: float) -> int:
-        ttl = now + 1.5
+    def _enqueue_waiter_locked(self, pid: int, waiter_id: str, now_mono: float) -> int:
+        ttl = now_mono + self.waiter_ttl_s
         for idx, (wpid, wid, _exp) in enumerate(self._waiters):
             if wid == waiter_id:
                 self._waiters[idx] = (wpid, wid, ttl)
@@ -565,8 +569,9 @@ class MetalLeaseSupervisor:
         waiter_id = str(payload.get("waiter_id") or "")
         enqueue = bool(payload.get("enqueue", False)) and bool(waiter_id)
         with self._cond:
-            now = time.time()
-            if self._state == LeaseState.DRAINING and now >= self._drain_until:
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            if self._state == LeaseState.DRAINING and now_mono >= self._drain_until:
                 self._finish_drain_locked()
             if self._state == LeaseState.DEGRADED:
                 return {"ok": False, "state": self._state.value, "error": "DEGRADED"}
@@ -576,25 +581,28 @@ class MetalLeaseSupervisor:
             if not pid or not self._pid_alive(pid):
                 return {"ok": False, "state": self._state.value, "error": "WORKER_GONE"}
 
-            self._prune_waiters_locked(now)
+            self._prune_waiters_locked(now_mono)
             if self._state != LeaseState.AVAILABLE:
-                pos = self._enqueue_waiter_locked(pid, waiter_id, now) if enqueue else None
+                pos = self._enqueue_waiter_locked(pid, waiter_id, now_mono) if enqueue else None
                 return {"ok": False, "state": self._state.value, "error": "BUSY", "queue_pos": pos}
 
             if self._waiters and self._waiters[0][1] != waiter_id:
-                pos = self._enqueue_waiter_locked(pid, waiter_id, now) if enqueue else None
+                pos = self._enqueue_waiter_locked(pid, waiter_id, now_mono) if enqueue else None
                 return {"ok": False, "state": self._state.value, "error": "BUSY", "queue_pos": pos}
 
             if self._waiters and self._waiters[0][1] == waiter_id:
                 self._waiters.pop(0)
 
+            lease_id = uuid.uuid4().hex
             grant = Grant(
                 pid=pid,
                 owner=owner,
                 token=f"{pid}:{uuid.uuid4().hex[:12]}",
-                granted_at=now,
-                expires_at=now + deadline_s,
+                granted_at=now_wall,
+                expires_at=now_mono + deadline_s,
                 op_name=op_name,
+                lease_id=lease_id,
+                granted_mono=now_mono,
             )
             self._grant = grant
             self._grants.append(grant)
@@ -603,6 +611,7 @@ class MetalLeaseSupervisor:
                 "ok": True,
                 "state": self._state.value,
                 "token": grant.token,
+                "lease_id": grant.lease_id,
                 "pid": pid,
                 "expires_at": grant.expires_at,
             }
@@ -610,20 +619,22 @@ class MetalLeaseSupervisor:
     def _release(self, peer_pid: Optional[int], payload: Dict[str, Any]) -> Dict[str, Any]:
         pid = peer_pid or int(payload.get("pid") or 0)
         token = str(payload.get("token") or "")
+        lease_id = str(payload.get("lease_id") or "")
         with self._cond:
             grant = self._grant
             if self._state != LeaseState.GRANTED or not grant:
                 return {"ok": False, "state": self._state.value, "error": "NOT_GRANTED"}
-            if grant.pid != pid or grant.token != token:
+            if grant.pid != pid or grant.token != token or (lease_id and grant.lease_id != lease_id):
                 return {"ok": False, "state": self._state.value, "error": "NOT_OWNER"}
             grant.released_at = time.time()
             self._state = LeaseState.DRAINING
-            self._drain_until = time.time() + self.drain_seconds
+            self._drain_until = time.monotonic() + self.drain_seconds
             return {"ok": True, "state": self._state.value}
 
     def _heartbeat(self, peer_pid: Optional[int], payload: Dict[str, Any]) -> Dict[str, Any]:
         pid = peer_pid or int(payload.get("pid") or 0)
         token = str(payload.get("token") or "")
+        lease_id = str(payload.get("lease_id") or "")
         try:
             deadline_s = max(0.05, float(payload.get("deadline_s", 30.0)))
         except (TypeError, ValueError):
@@ -632,9 +643,9 @@ class MetalLeaseSupervisor:
             grant = self._grant
             if self._state != LeaseState.GRANTED or not grant:
                 return {"ok": False, "state": self._state.value, "error": "NOT_GRANTED"}
-            if grant.pid != pid or grant.token != token:
+            if grant.pid != pid or grant.token != token or (lease_id and grant.lease_id != lease_id):
                 return {"ok": False, "state": self._state.value, "error": "NOT_OWNER"}
-            grant.expires_at = time.time() + deadline_s
+            grant.expires_at = time.monotonic() + deadline_s
             return {"ok": True, "state": self._state.value, "expires_at": grant.expires_at}
 
     def _on_disconnect(self, peer_pid: Optional[int]) -> None:
@@ -649,14 +660,14 @@ class MetalLeaseSupervisor:
         while not self._stop.is_set():
             recovering: Optional[Grant] = None
             with self._cond:
-                now = time.time()
+                now_mono = time.monotonic()
                 if self._state == LeaseState.GRANTED and self._grant is not None:
                     grant = self._grant
-                    if now >= grant.expires_at or grant.peer_gone:
+                    if now_mono >= grant.expires_at or grant.peer_gone:
                         self._state = LeaseState.RECOVERY
                         recovering = grant
                         self._recover_grant = grant
-                elif self._state == LeaseState.DRAINING and now >= self._drain_until:
+                elif self._state == LeaseState.DRAINING and now_mono >= self._drain_until:
                     self._finish_drain_locked()
                 elif self._state == LeaseState.DEGRADED and not self._memory_pressure_fn():
                     self._state = LeaseState.AVAILABLE
@@ -1116,6 +1127,7 @@ class LeaseSession:
         self.deadline_s = max(0.05, float(deadline_s))
         self.op_name = op_name
         self.token: Optional[str] = None
+        self.lease_id: Optional[str] = None
         self._sock: Optional[socket.socket] = None
         self._reader: Optional[Any] = None
         self.connect()
@@ -1172,6 +1184,7 @@ class LeaseSession:
             )
             if response.get("ok"):
                 self.token = str(response.get("token") or "")
+                self.lease_id = str(response.get("lease_id") or "")
                 return response
             if wait_s > 0 and response.get("error") == "BUSY":
                 remaining = deadline - time.monotonic()
@@ -1192,6 +1205,7 @@ class LeaseSession:
                 "op": "heartbeat",
                 "pid": self.pid,
                 "token": self.token or "",
+                "lease_id": self.lease_id or "",
                 "deadline_s": self.deadline_s,
             }
         )
@@ -1200,7 +1214,13 @@ class LeaseSession:
         if settled:
             settle_metal()
         return self._roundtrip(
-            {"op": "release", "pid": self.pid, "token": self.token or "", "settled": settled}
+            {
+                "op": "release",
+                "pid": self.pid,
+                "token": self.token or "",
+                "lease_id": self.lease_id or "",
+                "settled": settled,
+            }
         )
 
     def close(self) -> None:
