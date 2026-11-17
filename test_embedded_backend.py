@@ -218,6 +218,18 @@ class EmbeddedBackendTests(unittest.TestCase):
         self.assertEqual(res["message"]["content"], "cached local answer")
         ModelResidencyManager.reset_residency()
 
+    def test_gemma4_repo_id_resolves_to_12gb_variant_not_gemma3_19gb(self):
+        from core.model_manager import check_model_requirements
+
+        with patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 20997.2}), \
+             patch("core.model_manager.importlib.util.find_spec", return_value=object()):
+            req = check_model_requirements("mlx-community/gemma-4-E4B-it-4bit", backend="embedded")
+
+        self.assertEqual(req["variant"], "gemma4")
+        self.assertEqual(req["required_memory_mb"], 12000)
+        self.assertTrue(req["enough_memory"])
+        self.assertTrue(req["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

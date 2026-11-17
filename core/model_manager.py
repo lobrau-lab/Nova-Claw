@@ -22,7 +22,15 @@ def resolve_model_choice(choice: str) -> Dict[str, Any]:
     clean = (choice or "").strip()
     low = clean.lower()
     for key, entry in config.MODEL_CATALOG.items():
-        if low == key or low in [a.lower() for a in entry.get("aliases", [])]:
+        repo_id = str(entry.get("repo_id", "")).lower()
+        omlx_id = str(entry.get("omlx_id", "")).lower()
+        aliases = [a.lower() for a in entry.get("aliases", [])]
+        if (
+            low == key
+            or low in aliases
+            or (repo_id and (low == repo_id or low.endswith("/" + repo_id.replace("/", "--"))))
+            or (omlx_id and low == omlx_id)
+        ):
             return dict(entry)
     family = detect_model_family(clean)
     base = dict(config.MODEL_CATALOG.get(family, config.MODEL_CATALOG["qwen"]))
