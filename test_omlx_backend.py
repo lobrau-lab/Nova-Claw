@@ -170,6 +170,40 @@ class OmlxBackendTests(unittest.TestCase):
         self.assertEqual(st_mixed["status"], "available")
         self.assertEqual(st_mixed["model"], omlx_gemma)
 
+    def test_embedded_fallback_skips_embedding_and_completes_chat_with_second_model(self):
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "embedded"
+        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+        manager._last_omlx_probe_error = None
+
+        models_resp = FakeResponse()
+        models_resp.read = lambda: json.dumps({
+            "data": [{"id": "bge-large-en-v1.5"}, {"id": "custom-chat-mlx-4bit"}]
+        }).encode()
+
+        chat_resp = FakeResponse()
+        chat_resp.read = lambda: json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "ok from chat model", "tool_calls": []}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 4},
+        }).encode()
+
+        seen_chat_models = []
+
+        def _fake_urlopen(req, timeout=0):
+            if req.full_url.endswith("/v1/models"):
+                return models_resp
+            body = json.loads(req.data.decode("utf-8"))
+            seen_chat_models.append(body["model"])
+            return chat_resp
+
+        with patch.object(manager, "_chat_embedded", side_effect=RuntimeError("insufficient available RAM")), \
+             patch("core.residency.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = manager.chat([{"role": "user", "content": "summarize status"}])
+
+        self.assertEqual(seen_chat_models, ["custom-chat-mlx-4bit"])
+        self.assertEqual(res["message"]["content"], "ok from chat model")
+        self.assertEqual(manager.model_name, "mlx-community/Qwen3.5-35B-A3B-4bit")
+
 
 if __name__ == "__main__":
     unittest.main()
