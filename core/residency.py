@@ -394,7 +394,20 @@ class ModelResidencyManager:
                     "model": None,
                     "detail": "oMLX returned no loaded models at /v1/models",
                 }
-            selected = self.model_name if self.model_name in models else models[0]
+            non_chat_tokens = ("embed", "bge-", "e5-", "minilm", "rerank", "whisper", "kokoro", "tts", "flux", "sdxl", "diffusion")
+            chat_models = [m for m in models if not any(tok in m.lower() for tok in non_chat_tokens)]
+            if not chat_models:
+                return {
+                    "status": "protocol_error",
+                    "model": None,
+                    "detail": "oMLX advertised only non-chat models at /v1/models",
+                }
+            preferred = [self.model_name]
+            for entry in getattr(config, "MODEL_CATALOG", {}).values():
+                omlx_id = entry.get("omlx_id")
+                if omlx_id:
+                    preferred.append(omlx_id)
+            selected = next((p for p in preferred if p in chat_models), chat_models[0])
             return {"status": "available", "model": selected, "detail": ""}
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
@@ -565,9 +578,9 @@ class ModelResidencyManager:
                 ) from exc
             if exc.code == 404:
                 raise RuntimeError(
-                    f"oMLX endpoint/API compatibility error (HTTP 404) at {config.OMLX_URL}/v1/chat/completions: {detail}"
+                    f"oMLX endpoint/API compatibility error (HTTP 404, model='{self.model_name}') at {config.OMLX_URL}/v1/chat/completions: {detail}"
                 ) from exc
-            raise RuntimeError(f"oMLX request failed ({exc.code}): {detail}") from exc
+            raise RuntimeError(f"oMLX request failed ({exc.code}, model='{self.model_name}'): {detail}") from exc
         except TimeoutError as exc:
             raise RuntimeError(f"oMLX server unresponsive (timed out) at {config.OMLX_URL}") from exc
         except urllib.error.URLError as exc:

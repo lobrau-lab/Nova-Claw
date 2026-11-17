@@ -149,6 +149,26 @@ class OmlxBackendTests(unittest.TestCase):
         self.assertEqual(req.get_header("Authorization"), f"Bearer {secret}")
         self.assertNotIn(secret, str(ctx.exception))
         self.assertIn("[REDACTED]", str(ctx.exception))
+        self.assertIn(config.DEFAULT_MODEL, str(ctx.exception))
+
+    def test_probe_omlx_excludes_non_chat_models_and_prefers_configured_omlx_id(self):
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+
+        embed_only = FakeResponse()
+        embed_only.read = lambda: json.dumps({"data": [{"id": "bge-large-en-v1.5"}, {"id": "nomic-embed-text"}]}).encode()
+        with patch("core.residency.urllib.request.urlopen", return_value=embed_only):
+            st_embed = manager._probe_omlx_status()
+        self.assertEqual(st_embed["status"], "protocol_error")
+        self.assertIn("non-chat", st_embed["detail"])
+
+        mixed = FakeResponse()
+        omlx_gemma = config.MODEL_CATALOG["gemma"]["omlx_id"]
+        mixed.read = lambda: json.dumps({"data": [{"id": "bge-large-en-v1.5"}, {"id": omlx_gemma}]}).encode()
+        with patch("core.residency.urllib.request.urlopen", return_value=mixed):
+            st_mixed = manager._probe_omlx_status()
+        self.assertEqual(st_mixed["status"], "available")
+        self.assertEqual(st_mixed["model"], omlx_gemma)
 
 
 if __name__ == "__main__":
