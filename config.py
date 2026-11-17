@@ -177,7 +177,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "kv_slots": 6,
         "enable_thinking": False,
         "capabilities": ["general", "reasoning", "tools"],
-        "required_memory_mb": 12000,
+        "required_memory_mb": 8000,
         "description": "Gemma 4 E4B Instruct (4-bit MLX) — higher-capability general model.",
     },
     "gemma": {

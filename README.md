@@ -85,7 +85,7 @@ Nova-Claw supports four backend modes (`NOVA_MODEL_BACKEND`, default `embedded`)
 |---|---|---|---|
 | `qwen3.5` (default) | `mlx-community/Qwen3.5-35B-A3B-4bit` | `embedded` | `18,000 MB` (`21,226 MB` total) |
 | `qwen2.5` | `mlx-community/Qwen2.5-Coder-32B-Instruct-4bit` | `embedded` | `18,000 MB` (`21,226 MB` total) |
-| `gemma4` | `mlx-community/gemma-4-E4B-it-4bit` | `embedded` | `12,000 MB` (`15,226 MB` total) |
+| `gemma4` | `mlx-community/gemma-4-E4B-it-4bit` | `embedded` | `8,000 MB` (`11,226 MB` total) |
 | `gemma3` / `gemma` | `mlx-community/gemma-3-27b-it-4bit` | `embedded` | `19,000 MB` (`22,226 MB` total) |
 | `deepseek` | `mlx-community/DeepSeek-R1-Distill-Qwen-32B-4bit` | `mlx` | `24,000 MB` (`27,226 MB` total) |
 | `gpt-oss` | `mlx-community/gpt-oss-20b-4bit` | `mlx` | `16,000 MB` (`19,226 MB` total) |

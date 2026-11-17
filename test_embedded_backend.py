@@ -154,6 +154,10 @@ class EmbeddedBackendTests(unittest.TestCase):
             tmp_path = Path(tmp)
             with patch.object(config, "DB_PATH", tmp_path / "nova.db"), \
                  patch.object(config, "MODEL_ROUTING_MODE", "auto"), \
+                 patch.object(config, "DEFAULT_MODEL", "mlx-community/Qwen3.5-35B-A3B-4bit"), \
+                 patch.object(config, "EMBEDDED_MODEL", "mlx-community/Qwen3.5-35B-A3B-4bit"), \
+                 patch.object(config, "MODEL_BACKEND", "embedded"), \
+                 patch("voice.assistant.get_system_metrics", return_value={"avail_ram_mb": 25000.0}), \
                  patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 25000.0}), \
                  patch("core.model_manager.importlib.util.find_spec", side_effect=lambda name: object() if name == "mlx_vlm" else None):
                 assistant = NovaVoiceAssistant(
@@ -218,15 +222,15 @@ class EmbeddedBackendTests(unittest.TestCase):
         self.assertEqual(res["message"]["content"], "cached local answer")
         ModelResidencyManager.reset_residency()
 
-    def test_gemma4_repo_id_resolves_to_12gb_variant_not_gemma3_19gb(self):
+    def test_gemma4_repo_id_resolves_to_8gb_variant_not_gemma3_19gb(self):
         from core.model_manager import check_model_requirements
 
-        with patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 20997.2}), \
+        with patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 14998.6}), \
              patch("core.model_manager.importlib.util.find_spec", return_value=object()):
             req = check_model_requirements("mlx-community/gemma-4-E4B-it-4bit", backend="embedded")
 
         self.assertEqual(req["variant"], "gemma4")
-        self.assertEqual(req["required_memory_mb"], 12000)
+        self.assertEqual(req["required_memory_mb"], 8000)
         self.assertTrue(req["enough_memory"])
         self.assertTrue(req["ok"])
 
