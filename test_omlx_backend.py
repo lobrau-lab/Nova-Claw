@@ -65,6 +65,91 @@ class OmlxBackendTests(unittest.TestCase):
         if config.OMLX_API_KEY:
             self.assertNotIn(config.OMLX_API_KEY, request.data.decode())
 
+    def test_probe_omlx_status_classifies_http_and_transport_states(self):
+        import io
+        import os
+        import urllib.error
+
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.model_name = "gemma-4-E4B"
+
+        # 401 -> auth_error (not unavailable)
+        err_401 = urllib.error.HTTPError(f"{config.OMLX_URL}/v1/models", 401, "Unauthorized", {}, io.BytesIO(b""))
+        with patch("core.residency.urllib.request.urlopen", side_effect=err_401):
+            st = manager._probe_omlx_status()
+        self.assertEqual(st["status"], "auth_error")
+        self.assertIn("401", st["detail"])
+
+        # 404 -> endpoint_error
+        err_404 = urllib.error.HTTPError(f"{config.OMLX_URL}/v1/models", 404, "Not Found", {}, io.BytesIO(b""))
+        with patch("core.residency.urllib.request.urlopen", side_effect=err_404):
+            st = manager._probe_omlx_status()
+        self.assertEqual(st["status"], "endpoint_error")
+        self.assertIn("404", st["detail"])
+
+        # TimeoutError -> timeout
+        with patch("core.residency.urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            st = manager._probe_omlx_status()
+        self.assertEqual(st["status"], "timeout")
+
+        # URLError -> unavailable
+        with patch("core.residency.urllib.request.urlopen", side_effect=urllib.error.URLError("Connection refused")):
+            st = manager._probe_omlx_status()
+        self.assertEqual(st["status"], "unavailable")
+
+        # Invalid JSON -> protocol_error
+        bad_resp = FakeResponse()
+        bad_resp.read = lambda: b"{not json"
+        with patch("core.residency.urllib.request.urlopen", return_value=bad_resp):
+            st = manager._probe_omlx_status()
+        self.assertEqual(st["status"], "protocol_error")
+
+    def test_embedded_surfaces_omlx_auth_error_instead_of_collapsing_to_unreachable(self):
+        import io
+        import urllib.error
+
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "embedded"
+        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+        manager._last_omlx_probe_error = None
+
+        err_401 = urllib.error.HTTPError(f"{config.OMLX_URL}/v1/models", 401, "Unauthorized", {}, io.BytesIO(b""))
+        with patch.object(manager, "_chat_embedded", side_effect=RuntimeError("insufficient available RAM")), \
+             patch("core.residency.urllib.request.urlopen", side_effect=err_401):
+            with self.assertRaises(RuntimeError) as ctx:
+                manager.chat([{"role": "user", "content": "hi"}])
+
+        self.assertIn("insufficient available RAM", str(ctx.exception))
+        self.assertIn("oMLX authentication failed (HTTP 401)", str(ctx.exception))
+
+    def test_omlx_env_key_precedence_and_credential_redaction(self):
+        import io
+        import os
+        import urllib.error
+
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "omlx"
+        manager.model_name = config.DEFAULT_MODEL
+
+        secret = "super-secret-env-token-123"
+        err_500 = urllib.error.HTTPError(
+            f"{config.OMLX_URL}/v1/chat/completions",
+            500,
+            "Server Error",
+            {},
+            io.BytesIO(f"bad token Bearer {secret} and {secret}".encode()),
+        )
+        with patch.dict(os.environ, {"OMLX_API_KEY": secret}), \
+             patch.object(config, "OMLX_API_KEY", "old-settings-key"), \
+             patch("core.residency.urllib.request.urlopen", side_effect=err_500) as urlopen:
+            with self.assertRaises(RuntimeError) as ctx:
+                manager._chat_omlx([{"role": "user", "content": "hi"}], None, 32, 0.2)
+
+        req = urlopen.call_args.args[0]
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {secret}")
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

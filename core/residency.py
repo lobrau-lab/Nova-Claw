@@ -194,7 +194,7 @@ class ModelResidencyManager:
         if self.backend == "embedded":
             try:
                 return self._chat_embedded(messages, tools, max_tokens, temperature)
-            except RuntimeError:
+            except RuntimeError as exc:
                 omlx_model = self._probe_omlx_model()
                 if omlx_model:
                     prev_model = self.model_name
@@ -203,6 +203,9 @@ class ModelResidencyManager:
                         return self._chat_omlx(messages, tools, max_tokens, temperature)
                     finally:
                         self.model_name = prev_model
+                probe_err = getattr(self, "_last_omlx_probe_error", None)
+                if probe_err:
+                    raise RuntimeError(f"{exc}; {probe_err}") from exc
                 raise
 
         if not self._ensure_loaded() or ModelResidencyManager._model is None or ModelResidencyManager._tokenizer is None:
@@ -215,6 +218,9 @@ class ModelResidencyManager:
                 finally:
                     self.model_name = prev_model
             detail = getattr(self, "_last_load_error", None) or f"MLX backend is unavailable for '{self.model_name}'"
+            probe_err = getattr(self, "_last_omlx_probe_error", None)
+            if probe_err:
+                detail = f"{detail}; {probe_err}"
             raise RuntimeError(detail)
 
         from mlx_lm import generate
@@ -349,26 +355,102 @@ class ModelResidencyManager:
             "duration_sec": round(dur, 2),
         }
 
-    def _probe_omlx_model(self) -> Optional[str]:
-        """Return an available oMLX model ID if a local oMLX server is reachable, else None."""
+    @staticmethod
+    def _resolve_omlx_api_key() -> str:
+        """Resolve oMLX API key with OMLX_API_KEY env var taking precedence over config."""
+        return os.getenv("OMLX_API_KEY") or getattr(config, "OMLX_API_KEY", "") or ""
+
+    @staticmethod
+    def _sanitize_omlx_detail(text: str, api_key: str) -> str:
+        cleaned = re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", text or "", flags=re.IGNORECASE)
+        if api_key:
+            cleaned = cleaned.replace(api_key, "[REDACTED]")
+        return cleaned
+
+    def _probe_omlx_status(self) -> Dict[str, Any]:
+        """Probe local oMLX server and classify availability, auth, endpoint, timeout, or protocol state."""
+        api_key = self._resolve_omlx_api_key()
         try:
             req = urllib.request.Request(
                 f"{config.OMLX_URL}/v1/models",
                 headers={
-                    **({"Authorization": f"Bearer {config.OMLX_API_KEY}"} if config.OMLX_API_KEY else {}),
+                    **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
                 },
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=0.5) as resp:
-                payload = json.loads(resp.read().decode("utf-8")) or {}
+                raw = resp.read().decode("utf-8")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                return {
+                    "status": "protocol_error",
+                    "model": None,
+                    "detail": "oMLX returned an invalid /v1/models response",
+                }
             models = [m.get("id") for m in payload.get("data", []) if isinstance(m, dict) and m.get("id")]
             if not models:
-                return None
-            if self.model_name in models:
-                return self.model_name
-            return models[0]
-        except Exception:
-            return None
+                return {
+                    "status": "protocol_error",
+                    "model": None,
+                    "detail": "oMLX returned no loaded models at /v1/models",
+                }
+            selected = self.model_name if self.model_name in models else models[0]
+            return {"status": "available", "model": selected, "detail": ""}
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                return {
+                    "status": "auth_error",
+                    "http_status": exc.code,
+                    "model": None,
+                    "detail": f"oMLX authentication failed (HTTP {exc.code}): check OMLX_API_KEY or ~/.omlx/settings.json",
+                }
+            if exc.code == 404:
+                return {
+                    "status": "endpoint_error",
+                    "http_status": exc.code,
+                    "model": None,
+                    "detail": f"oMLX endpoint/API compatibility error (HTTP {exc.code}) at {config.OMLX_URL}/v1/models",
+                }
+            return {
+                "status": "endpoint_error",
+                "http_status": exc.code,
+                "model": None,
+                "detail": f"oMLX HTTP error ({exc.code}) at {config.OMLX_URL}/v1/models",
+            }
+        except TimeoutError:
+            return {
+                "status": "timeout",
+                "model": None,
+                "detail": f"oMLX server unresponsive (timed out) at {config.OMLX_URL}",
+            }
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                return {
+                    "status": "timeout",
+                    "model": None,
+                    "detail": f"oMLX server unresponsive (timed out) at {config.OMLX_URL}",
+                }
+            return {
+                "status": "unavailable",
+                "model": None,
+                "detail": f"oMLX server unavailable at {config.OMLX_URL}",
+            }
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return {
+                "status": "protocol_error",
+                "model": None,
+                "detail": "oMLX returned an invalid response",
+            }
+
+    def _probe_omlx_model(self) -> Optional[str]:
+        """Return an available oMLX model ID if reachable and authenticated, else None (recording non-unavailable errors)."""
+        self._last_omlx_probe_error = None
+        probe = self._probe_omlx_status()
+        if probe["status"] == "available":
+            return probe["model"]
+        if probe["status"] != "unavailable":
+            self._last_omlx_probe_error = probe["detail"]
+        return None
 
     def _chat_embedded(
         self,
@@ -460,12 +542,13 @@ class ModelResidencyManager:
         if tools:
             payload["tools"] = tools
 
+        api_key = self._resolve_omlx_api_key()
         request = urllib.request.Request(
             f"{config.OMLX_URL}/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                **({"Authorization": f"Bearer {config.OMLX_API_KEY}"} if config.OMLX_API_KEY else {}),
+                **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
             },
             method="POST",
         )
@@ -474,10 +557,26 @@ class ModelResidencyManager:
             with urllib.request.urlopen(request, timeout=120) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            raw_detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            detail = self._sanitize_omlx_detail(raw_detail, api_key)
+            if exc.code in (401, 403):
+                raise RuntimeError(
+                    f"oMLX authentication failed (HTTP {exc.code}): check OMLX_API_KEY or ~/.omlx/settings.json"
+                ) from exc
+            if exc.code == 404:
+                raise RuntimeError(
+                    f"oMLX endpoint/API compatibility error (HTTP 404) at {config.OMLX_URL}/v1/chat/completions: {detail}"
+                ) from exc
             raise RuntimeError(f"oMLX request failed ({exc.code}): {detail}") from exc
+        except TimeoutError as exc:
+            raise RuntimeError(f"oMLX server unresponsive (timed out) at {config.OMLX_URL}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"oMLX is unavailable at {config.OMLX_URL}: {exc.reason}") from exc
+            if isinstance(exc.reason, TimeoutError):
+                raise RuntimeError(f"oMLX server unresponsive (timed out) at {config.OMLX_URL}") from exc
+            reason = self._sanitize_omlx_detail(str(exc.reason), api_key)
+            raise RuntimeError(f"oMLX is unavailable at {config.OMLX_URL}: {reason}") from exc
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"oMLX returned an invalid response: {exc}") from exc
 
         choice = (result.get("choices") or [{}])[0]
         message = choice.get("message") or {}
