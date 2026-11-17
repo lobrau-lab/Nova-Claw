@@ -80,6 +80,7 @@ class ModelResidencyManager:
 
     def _ensure_loaded(self) -> bool:
         """Loads model into 32GB Unified Memory and pins it."""
+        self._last_load_error = None
         if self.backend == "omlx":
             ModelResidencyManager._model_name = self.model_name
             return True
@@ -91,6 +92,7 @@ class ModelResidencyManager:
         from core.model_manager import check_model_requirements
         requirements = check_model_requirements(self.model_name, backend=self.backend)
         if not requirements["ok"]:
+            self._last_load_error = requirements.get("reason") or f"model requirements not met for '{self.model_name}'"
             print(f"⚠️ [Model Guard] Refusing '{self.model_name}': {requirements}")
             return False
 
@@ -124,11 +126,13 @@ class ModelResidencyManager:
                 f"Zero-copy Metal + Wired Limit ({ModelResidencyManager._wired_limit_mb:.0f} MB) + KV Trie Cache active."
             )
             return True
-        except ImportError:
-            print("⚠️ [MLX Engine] 'mlx_lm' not installed in current Python environment. Running in emulation mode.")
+        except ImportError as exc:
+            self._last_load_error = f"backend package 'mlx_lm' is not installed: {exc}"
+            print(f"⚠️ [MLX Engine] {self._last_load_error}")
             return False
         except Exception as e:
-            print(f"⚠️ [MLX Engine] Could not load '{self.model_name}' via MLX: {e}")
+            self._last_load_error = f"could not load '{self.model_name}' via MLX: {e}"
+            print(f"⚠️ [MLX Engine] {self._last_load_error}")
             return False
 
     def _ensure_embedded_loaded(self) -> bool:
@@ -201,11 +205,17 @@ class ModelResidencyManager:
                         self.model_name = prev_model
                 raise
 
-        self._ensure_loaded()
-
-        if ModelResidencyManager._model is None or ModelResidencyManager._tokenizer is None:
-            # Emulated inference response when mlx_lm is not available (e.g. CI/sandbox)
-            return self._emulated_chat(messages, tools)
+        if not self._ensure_loaded() or ModelResidencyManager._model is None or ModelResidencyManager._tokenizer is None:
+            omlx_model = self._probe_omlx_model()
+            if omlx_model:
+                prev_model = self.model_name
+                try:
+                    self.model_name = omlx_model
+                    return self._chat_omlx(messages, tools, max_tokens, temperature)
+                finally:
+                    self.model_name = prev_model
+            detail = getattr(self, "_last_load_error", None) or f"MLX backend is unavailable for '{self.model_name}'"
+            raise RuntimeError(detail)
 
         from mlx_lm import generate
 

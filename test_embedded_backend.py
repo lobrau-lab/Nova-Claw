@@ -72,6 +72,8 @@ class EmbeddedBackendTests(unittest.TestCase):
         self.assertIn("14390 MB", str(ctx.exception))
 
     def test_embedded_falls_back_to_live_omlx_when_embedded_fails(self):
+        ModelResidencyManager._instance = None
+        ModelResidencyManager.reset_residency()
         manager = ModelResidencyManager.__new__(ModelResidencyManager)
         manager.backend = "embedded"
         manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
@@ -100,6 +102,121 @@ class EmbeddedBackendTests(unittest.TestCase):
             with patch.object(config, "MODELS_DIR", models_dir):
                 resolved = resolve_local_model_path("mlx-community/Qwen3.5-35B-A3B-4bit")
             self.assertEqual(resolved, str(local_repo))
+
+    def test_missing_mlx_lm_reports_dependency_specific_failure(self):
+        ModelResidencyManager._instance = None
+        ModelResidencyManager.reset_residency()
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "mlx"
+        manager.model_name = "mlx-community/DeepSeek-R1-Distill-Qwen-32B-4bit"
+        manager._last_load_error = None
+
+        with patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 30000.0}), \
+             patch("core.model_manager.importlib.util.find_spec", return_value=None), \
+             patch.object(manager, "_probe_omlx_model", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                manager.chat([{"role": "user", "content": "hi"}])
+
+        self.assertIn("backend package 'mlx_lm' is not installed", str(ctx.exception))
+
+    def test_hf_offline_load_failure_is_reported(self):
+        ModelResidencyManager._instance = None
+        ModelResidencyManager.reset_residency()
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "embedded"
+        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+        manager._last_load_error = None
+
+        fake_mlx_vlm = types.ModuleType("mlx_vlm")
+        fake_mlx_vlm.__spec__ = types.SimpleNamespace(name="mlx_vlm")
+        def _fail_load(_target):
+            raise OSError("HF_HUB_OFFLINE=1 and snapshot not found")
+        fake_mlx_vlm.load = _fail_load
+
+        with patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 30000.0}), \
+             patch.dict(sys.modules, {"mlx_vlm": fake_mlx_vlm}), \
+             patch.object(manager, "_probe_omlx_model", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                manager.chat([{"role": "user", "content": "hi"}])
+
+        self.assertIn("could not load", str(ctx.exception))
+        self.assertIn("HF_HUB_OFFLINE=1", str(ctx.exception))
+
+    def test_auto_routing_skips_unsupported_mlx_catalog_entry(self):
+        import tempfile
+        from pathlib import Path
+        import config
+        from voice.assistant import NovaVoiceAssistant
+
+        ModelResidencyManager._instance = None
+        ModelResidencyManager.reset_residency()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with patch.object(config, "DB_PATH", tmp_path / "nova.db"), \
+                 patch.object(config, "MODEL_ROUTING_MODE", "auto"), \
+                 patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 25000.0}), \
+                 patch("core.model_manager.importlib.util.find_spec", side_effect=lambda name: object() if name == "mlx_vlm" else None):
+                assistant = NovaVoiceAssistant(
+                    model_name="mlx-community/Qwen3.5-35B-A3B-4bit",
+                    voice_name="Samantha",
+                )
+                assistant.residency = types.SimpleNamespace(
+                    model_name="mlx-community/Qwen3.5-35B-A3B-4bit",
+                    backend="embedded",
+                    chat=lambda **kwargs: {"message": {"role": "assistant", "content": "done", "tool_calls": []}},
+                )
+
+                out = assistant.process_command("debug the root cause of this architecture failure", voice_output=False)
+
+        self.assertEqual(out, "done")
+        self.assertEqual(assistant.residency.model_name, "mlx-community/Qwen3.5-35B-A3B-4bit")
+        self.assertEqual(assistant.residency.backend, "embedded")
+
+    def test_supported_cached_model_loads_from_local_models_dir_and_generates(self):
+        import tempfile
+        from pathlib import Path
+        import config
+
+        ModelResidencyManager._instance = None
+        ModelResidencyManager.reset_residency()
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "embedded"
+        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+        manager._last_load_error = None
+
+        class Result:
+            text = "cached local answer"
+            generation_tokens = 3
+            prompt_tokens = 5
+            cached_tokens = 0
+            prompt_tps = 100.0
+            generation_tps = 25.0
+            peak_memory = 1.0
+
+        loaded_targets = []
+        fake_mlx_vlm = types.ModuleType("mlx_vlm")
+        fake_mlx_vlm.__spec__ = types.SimpleNamespace(name="mlx_vlm")
+        def _fake_load(target):
+            loaded_targets.append(target)
+            return types.SimpleNamespace(config={}), object()
+        fake_mlx_vlm.load = _fake_load
+        fake_mlx_vlm.stream_generate = lambda *args, **kwargs: iter([Result()])
+        fake_prompt_utils = types.ModuleType("mlx_vlm.prompt_utils")
+        fake_prompt_utils.apply_chat_template = lambda *args, **kwargs: "formatted prompt"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp)
+            local_repo = models_dir / "mlx-community--Qwen3.5-35B-A3B-4bit"
+            local_repo.mkdir()
+            (local_repo / "config.json").write_text("{}", encoding="utf-8")
+            with patch.object(config, "MODELS_DIR", models_dir), \
+                 patch("core.model_manager.get_system_metrics", return_value={"avail_ram_mb": 25000.0}), \
+                 patch.dict(sys.modules, {"mlx_vlm": fake_mlx_vlm, "mlx_vlm.prompt_utils": fake_prompt_utils}):
+                res = manager.chat([{"role": "user", "content": "hello"}])
+
+        self.assertEqual(loaded_targets, [str(local_repo)])
+        self.assertEqual(res["message"]["content"], "cached local answer")
+        ModelResidencyManager.reset_residency()
 
 
 if __name__ == "__main__":
