@@ -291,10 +291,10 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             "  /note <text>        Save a note to Desktop notes\n"
             "  /status             Show RAM, model, lease & job status\n"
             "  /jobs               List recent governor jobs\n"
-            "  /clear              Clear conversation history\n"
+            "  /clear, /new        Clear conversation history\n"
             "  /exit               Quit HUD"
         )
-    if stripped == "/clear":
+    if stripped in ("/clear", "/new"):
         agent.reset_history()
         return False, "Conversation history cleared."
     if stripped == "/status":

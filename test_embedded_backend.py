@@ -234,6 +234,44 @@ class EmbeddedBackendTests(unittest.TestCase):
         self.assertTrue(req["enough_memory"])
         self.assertTrue(req["ok"])
 
+    def test_extracts_gemma4_native_tool_calls_with_custom_string_delimiters(self):
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        sample = (
+            "I will begin by reading README.md.\n"
+            '<|tool_call>call:glob_files{pattern:<|"|>*<|"|>,path:<|"|>/Users/tk/Desktop/Nova-Claw/<|"|>}<tool_call|>\n'
+            '<|tool_call>call:read_file{path:<|"|>/Users/tk/Desktop/Nova-Claw/README.md<|"|>,offset:1,limit:50}<|tool_call|>'
+        )
+        calls = manager._extract_tool_calls(sample)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["function"]["name"], "glob_files")
+        self.assertEqual(
+            calls[0]["function"]["arguments"],
+            {"pattern": "*", "path": "/Users/tk/Desktop/Nova-Claw/"},
+        )
+        self.assertEqual(calls[1]["function"]["name"], "read_file")
+        self.assertEqual(
+            calls[1]["function"]["arguments"],
+            {"path": "/Users/tk/Desktop/Nova-Claw/README.md", "offset": 1, "limit": 50},
+        )
+
+    def test_resolve_model_choice_normalizes_hf_cache_dir_name_and_arrow_path(self):
+        import tempfile
+        from pathlib import Path
+        from core.model_manager import resolve_local_model_path, resolve_model_choice
+
+        qwen = resolve_model_choice("models--mlx-community--Qwen3.5-35B-A3B-4bit")
+        self.assertEqual(qwen["repo_id"], "mlx-community/Qwen3.5-35B-A3B-4bit")
+        self.assertEqual(qwen["variant"], "qwen3.5")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_dir = Path(tmp) / "models--zecanard--gemma-4-E4B-it-ultra-uncensored-heretic-MLX-4bit-mixed_4_6"
+            snap = hub_dir / "snapshots" / "abc123"
+            snap.mkdir(parents=True)
+            pasted = f"{hub_dir.name} -> {hub_dir}"
+            resolved_choice = resolve_model_choice(pasted)
+            self.assertEqual(resolved_choice["repo_id"], str(hub_dir))
+            self.assertEqual(resolve_local_model_path(pasted), str(snap))
+
 
 if __name__ == "__main__":
     unittest.main()

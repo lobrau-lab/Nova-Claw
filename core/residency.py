@@ -480,7 +480,10 @@ class ModelResidencyManager:
         from mlx_vlm import stream_generate
         from mlx_vlm.prompt_utils import apply_chat_template
 
-        formatted_messages = [dict(message) for message in messages]
+        formatted_messages = [
+            {**message, "content": "" if message.get("content") is None else message.get("content")}
+            for message in messages
+        ]
         if tools:
             tool_instruction = (
                 "\n\nAvailable tools (use strictly when needed):\n"
@@ -664,7 +667,50 @@ class ModelResidencyManager:
                     arguments[key] = value
             tool_calls.append({"function": {"name": name, "arguments": arguments}})
 
+        # Gemma 4 native tool-call format: <|tool_call>call:name{key:<|"|>val<|"|>}<tool_call|>
+        tool_calls.extend(self._extract_gemma4_tool_calls(text))
+
         return tool_calls
+
+    @staticmethod
+    def _parse_gemma4_args(raw_args: str) -> Optional[Dict[str, Any]]:
+        # Step 1: Replace <|"|>...<|"|> literals with standard JSON-escaped strings.
+        out: List[str] = []
+        i = 0
+        n = len(raw_args)
+        delim = '<|"|>'
+        while i < n:
+            if raw_args.startswith(delim, i):
+                end = raw_args.find(delim, i + len(delim))
+                if end == -1:
+                    return None
+                out.append(json.dumps(raw_args[i + len(delim):end]))
+                i = end + len(delim)
+            else:
+                out.append(raw_args[i])
+                i += 1
+        normalized = "".join(out)
+        # Step 2: Quote unquoted object keys outside JSON string literals.
+        parts = re.split(r'("(?:\\.|[^"\\])*")', normalized)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:', r'\1"\2":', parts[idx])
+        try:
+            parsed = json.loads("".join(parts))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def _extract_gemma4_tool_calls(self, text: str) -> List[Dict[str, Any]]:
+        calls: List[Dict[str, Any]] = []
+        pattern = re.compile(
+            r'(?:<\|tool_call>|<tool_call>)\s*call:([A-Za-z0-9_]+)(\{.*?\})\s*(?:<tool_call\|>|<\|tool_call\|>|</tool_call>)',
+            re.DOTALL,
+        )
+        for name, raw_args in pattern.findall(text):
+            args = self._parse_gemma4_args(raw_args)
+            if args is not None:
+                calls.append({"function": {"name": name, "arguments": args}})
+        return calls
 
     def _emulated_chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
         user_text = messages[-1].get("content", "")

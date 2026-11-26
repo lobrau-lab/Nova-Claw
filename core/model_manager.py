@@ -17,9 +17,23 @@ from core.harness import auto_tune_environment, detect_model_family, get_harness
 from core.telemetry import get_system_metrics
 
 
+def _normalize_model_choice(choice: str) -> str:
+    clean = (choice or "").strip()
+    if " -> " in clean:
+        left, right = clean.split(" -> ", 1)
+        right_path = Path(right.strip()).expanduser()
+        if right_path.is_dir():
+            return str(right_path)
+        clean = left.strip()
+    if clean.startswith("models--") and clean.count("--") >= 2:
+        org, repo = clean[len("models--"):].split("--", 1)
+        return f"{org}/{repo}"
+    return clean
+
+
 def resolve_model_choice(choice: str) -> Dict[str, Any]:
     """Resolves a shorthand family name ('gemma', 'qwen', 'deepseek', 'gpt-oss', 'get-oss') or repo ID."""
-    clean = (choice or "").strip()
+    clean = _normalize_model_choice(choice)
     low = clean.lower()
     for key, entry in config.MODEL_CATALOG.items():
         repo_id = str(entry.get("repo_id", "")).lower()
@@ -40,12 +54,26 @@ def resolve_model_choice(choice: str) -> Dict[str, Any]:
 
 
 def resolve_local_model_path(choice: str) -> str:
-    """Return a local model directory if weights exist in DeepClaw_Models, otherwise the repo ID/choice."""
-    clean = (choice or "").strip()
+    """Return a local model directory if weights exist in DeepClaw_Models or HF cache, otherwise the repo ID/choice."""
+    raw = (choice or "").strip()
+    if " -> " in raw:
+        _, right = raw.split(" -> ", 1)
+        right_path = Path(right.strip()).expanduser()
+        if right_path.is_dir():
+            raw = str(right_path)
+    clean = _normalize_model_choice(raw)
     if not clean:
         return clean
-    candidate = Path(clean).expanduser()
+    candidate = Path(raw).expanduser()
     if candidate.is_dir():
+        snapshots = candidate / "snapshots"
+        if snapshots.is_dir():
+            try:
+                snaps = sorted([p for p in snapshots.iterdir() if p.is_dir()])
+                if snaps:
+                    return str(snaps[-1])
+            except OSError:
+                pass
         return str(candidate)
     safe_folder = clean.replace("/", "--")
     local_dir = Path(config.MODELS_DIR).expanduser() / safe_folder

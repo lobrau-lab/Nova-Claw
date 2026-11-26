@@ -197,7 +197,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
             continue
         if line in ("/exit", "/quit"):
             break
-        if line == "/clear":
+        if line in ("/clear", "/new"):
             assistant.reset_history()
             print("Conversation history cleared.")
             continue
@@ -217,6 +217,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
             else:
                 tuned = select_and_tune_model(arg)
                 assistant.residency.model_name = tuned["model_name"]
+                assistant.residency.backend = tuned["backend"]
                 print(f"Switched & auto-tuned model: {tuned['model_name']} ({tuned['family']})")
             continue
         if line.startswith("/note "):
