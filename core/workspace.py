@@ -22,6 +22,20 @@ def get_approved_roots() -> List[Path]:
     return [Path(p).resolve() for p in config.WORKSPACE_ROOTS]
 
 
+def register_launch_workspace(path: Union[str, Path]) -> Path | None:
+    """Approve an explicit launch directory (e.g. cwd when starting `claw`) unless it is too broad or restricted."""
+    target = Path(path).expanduser().resolve()
+    home = Path.home().resolve()
+    if target in (Path("/"), home, Path("/Users"), Path("/home")):
+        return None
+    for restricted in config.RESTRICTED_SYSTEM_PATHS:
+        if str(target).startswith(restricted):
+            return None
+    if not is_path_in_approved_workspace(target):
+        config.WORKSPACE_ROOTS.append(target)
+    return target
+
+
 def is_path_in_approved_workspace(path: Union[str, Path]) -> bool:
     try:
         target = Path(path).resolve()

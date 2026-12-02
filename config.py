@@ -32,6 +32,10 @@ WORKSPACE_ROOTS = [
     Path.home() / "Documents" / "DeepClaw",
     APP_DIR,
     Path("/tmp"),
+] + [
+    Path(p).expanduser().resolve()
+    for p in os.getenv("NOVA_WORKSPACE_ROOTS", "").split(os.pathsep)
+    if p.strip()
 ]
 COMPACTOR_ROOTS = [
     Path(p).expanduser().resolve()

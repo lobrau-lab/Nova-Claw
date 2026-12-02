@@ -139,6 +139,20 @@ class ExecutionSafetyTests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 1.5)
             self.assert_process_stopped(int(pid_file.read_text(encoding="utf-8")))
 
+    def test_register_launch_workspace_approves_project_cwd_but_rejects_home_and_system(self):
+        import config
+        from core.workspace import is_path_in_approved_workspace, register_launch_workspace
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            custom_dir = Path(directory) / "Songs"
+            custom_dir.mkdir()
+            with patch.object(config, "WORKSPACE_ROOTS", [config.APP_DIR]):
+                self.assertIsNone(register_launch_workspace(Path.home()))
+                self.assertIsNone(register_launch_workspace("/System/Library"))
+                approved = register_launch_workspace(custom_dir)
+                self.assertEqual(approved, custom_dir.resolve())
+                self.assertTrue(is_path_in_approved_workspace(custom_dir / "Song.md"))
+
 
 if __name__ == "__main__":
     unittest.main()

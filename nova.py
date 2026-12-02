@@ -32,6 +32,7 @@ from core.model_manager import (
 )
 from core.hud import run_hud
 from core.static_router import save_note_to_desktop
+from core.workspace import register_launch_workspace
 from memory.compactor import ContinuousCompactor
 from memory.db import MemoryStore
 from training.trainer import ModelTrainer
@@ -466,6 +467,7 @@ def main():
     discard_p.add_argument("task_id", type=str, help="Agent task ID")
 
     args = parser.parse_args()
+    register_launch_workspace(Path.cwd())
     # One supervisor per CLI process: Metal lease + SQLite writer + CAS memory.
     supervisor = None if os.getenv("NOVA_DISABLE_SUPERVISOR", "0") == "1" else get_supervisor()
     try:
