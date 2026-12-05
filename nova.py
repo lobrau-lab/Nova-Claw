@@ -37,7 +37,7 @@ from core.model_discovery import (
     download_official_google_model,
     recommend_best_model,
 )
-from core.onboard import apply_onboard_defaults, load_onboard_config, run_onboard
+from core.onboard import apply_onboard_defaults, load_onboard_config, reset_all_config, run_onboard, save_last_run_defaults, show_all_config
 from core.static_router import save_note_to_desktop
 from core.workspace import register_launch_workspace
 from memory.compactor import ContinuousCompactor
@@ -133,6 +133,10 @@ def cmd_ask(prompt: str, voice: bool = True, args: Optional[argparse.Namespace] 
     assistant = _build_assistant_from_args(args) if args else NovaVoiceAssistant()
     print(f"\n\033[1;34mUser:\033[0m {prompt}")
     ans = assistant.process_command(prompt, voice_output=voice)
+    try:
+        save_last_run_defaults(last_input=prompt, last_output=ans)
+    except Exception:
+        pass
     st = assistant.last_stats
     if st.get("tokens_per_sec"):
         print(f"  \033[90m[{st.get('eval_count', 0)} gen tok @ {st['tokens_per_sec']} tok/s · KV cached {st.get('cached_tokens', 0)}/{st.get('prompt_tokens', 0)} · {st.get('duration_sec', 0)}s]\033[0m")
@@ -447,6 +451,61 @@ def _execute_command(args: argparse.Namespace) -> None:
         elif act == "discard":
             oid = int(args.outbox_id)
             print(json.dumps({"id": oid, "status": sup.arbiter.discard_outbox_effect(oid, reason="cli_operator_canceled")}, indent=2))
+    elif args.command == "config":
+        act = getattr(args, "config_action", "show")
+        if act == "show":
+            print(json.dumps(show_all_config(), indent=2, default=str))
+        elif act == "reset":
+            print(json.dumps(reset_all_config(prefer_google=getattr(args, "google", False)), indent=2, default=str))
+        elif act == "save-last":
+            print(json.dumps(save_last_run_defaults(), indent=2, default=str))
+    elif args.command == "tools":
+        from skills.system_discovery import discover_system_tools, search_system_tools
+        act = getattr(args, "tools_action", "scan")
+        if act == "scan":
+            print(json.dumps(discover_system_tools(), indent=2))
+        elif act == "search":
+            print(json.dumps(search_system_tools(getattr(args, "tools_query", None) or ""), indent=2, default=str))
+    elif args.command == "mcp":
+        from core.mcp_client import MCPRegistry, call_mcp_tool, list_mcp_tools
+        reg = MCPRegistry()
+        act = getattr(args, "mcp_action", "list")
+        if act == "list":
+            print(json.dumps(reg.load(), indent=2))
+        elif act == "add-stdio":
+            cmd = (getattr(args, "mcp_target", None) or "").split()
+            print(json.dumps(reg.register(args.mcp_name, transport="stdio", command=cmd), indent=2))
+        elif act == "add-http":
+            print(json.dumps(reg.register(args.mcp_name, transport="http", url=args.mcp_target), indent=2))
+        elif act == "tools":
+            print(json.dumps(list_mcp_tools(args.mcp_name, registry=reg), indent=2))
+        elif act == "call":
+            payload = json.loads(args.mcp_args) if getattr(args, "mcp_args", None) else {}
+            print(json.dumps(call_mcp_tool(args.mcp_name, args.mcp_target, payload, registry=reg), indent=2))
+        elif act == "remove":
+            print(json.dumps({"removed": reg.remove(args.mcp_name)}, indent=2))
+    elif args.command == "self-check":
+        from core.self_improve import self_inspect
+        from core.supervisor import get_active_supervisor
+        sup = get_active_supervisor()
+        print(json.dumps(self_inspect(arbiter=getattr(sup, "arbiter", None)), indent=2))
+    elif args.command == "minutes":
+        from voice.minutes import MinutesKeeper
+        mk = MinutesKeeper(title=getattr(args, "title", "") or "")
+        if getattr(args, "text", None):
+            for line in args.text.splitlines():
+                mk.add_utterance(line)
+        else:
+            print("Dictation minute-keeper active. Enter lines (blank or /done to finish):")
+            while True:
+                try:
+                    line = input("minutes> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not line or line in ("/done", "/exit"):
+                    break
+                mk.add_utterance(line)
+        print(json.dumps(mk.finalize(), indent=2))
     elif args.command == "download-model":
         cmd_model(
             action="download",
@@ -523,6 +582,26 @@ def main():
     outbox_p.add_argument("--status", type=str, default=None, help="Filter outbox list by status")
     outbox_p.add_argument("--limit", type=int, default=25)
     outbox_p.add_argument("--offset", type=int, default=0)
+
+    cfg_p = subparsers.add_parser("config", help="Show, reset, or save-last defaults (`claw-config`)")
+    cfg_p.add_argument("config_action", nargs="?", choices=("show", "reset", "save-last"), default="show")
+    cfg_p.add_argument("--google", action="store_true", help="Prefer Google/Gemma on reset")
+
+    tools_p = subparsers.add_parser("tools", help="Discover and search installed system CLIs and macOS apps")
+    tools_p.add_argument("tools_action", nargs="?", choices=("scan", "search"), default="scan")
+    tools_p.add_argument("tools_query", nargs="?", default=None)
+
+    mcp_p = subparsers.add_parser("mcp", help="Manage and invoke generic MCP servers")
+    mcp_p.add_argument("mcp_action", nargs="?", choices=("list", "add-stdio", "add-http", "tools", "call", "remove"), default="list")
+    mcp_p.add_argument("mcp_name", nargs="?", default=None)
+    mcp_p.add_argument("mcp_target", nargs="?", default=None)
+    mcp_p.add_argument("--args", dest="mcp_args", type=str, default=None)
+
+    subparsers.add_parser("self-check", help="Inspect Nova-Claw codebase, tests, and Arbiter health")
+
+    min_p = subparsers.add_parser("minutes", help="Dictation / court-minute keeper")
+    min_p.add_argument("--title", type=str, default="")
+    min_p.add_argument("--text", type=str, default=None)
 
     dl_p = subparsers.add_parser("download-model", help="Download a model (gemma, qwen, deepseek, gpt-oss / get-oss) and auto-tune environment")
     dl_p.add_argument("target", type=str, help="Model family or Hugging Face repo ID")

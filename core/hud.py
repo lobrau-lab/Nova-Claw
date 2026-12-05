@@ -290,6 +290,8 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             "  /model [name|list|servers|auto|backend <name>]  Manage models & servers\n"
             "  /obsidian [sync|search <q>]                     Sync/search Obsidian 2nd brain\n"
             "  /outbox [list|inspect|retry|fail|discard|schema|metrics]  Arbiter outbox\n"
+            "  /tools [scan|search <q>]                        Index/search installed CLIs\n"
+            "  /minutes <text>                                 Log dictation minutes\n"
             "  /note <text>                                    Save a note to Desktop notes\n"
             "  /status                                         Show RAM, model, lease & job status\n"
             "  /jobs                                           List recent governor jobs\n"
@@ -416,6 +418,25 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             oid = int(arg.partition(" ")[2].strip())
             return False, f"Outbox #{oid} -> {sup.arbiter.discard_outbox_effect(oid, reason='operator_canceled')}"
         return False, "Usage: /outbox [list|inspect <id>|retry <id>|fail <id>|discard <id>|schema|metrics]"
+    if stripped == "/tools" or stripped.startswith("/tools "):
+        arg = stripped.partition(" ")[2].strip()
+        from skills.system_discovery import discover_system_tools, search_system_tools
+        if not arg or arg == "scan":
+            res = discover_system_tools(include_help=False)
+            return False, f"Indexed {res['cli_count']} CLIs and {res['app_count']} macOS apps."
+        q = arg.partition(" ")[2].strip() if arg.startswith("search ") else arg
+        hits = search_system_tools(q, limit=6)
+        return False, "\n".join(f"- {h['name']}: {h.get('description', '')[:80]}" for h in hits) or f"No tools matched '{q}'."
+    if stripped == "/minutes" or stripped.startswith("/minutes "):
+        body = stripped.partition(" ")[2].strip()
+        if not body:
+            return False, "Usage: /minutes <dictated lines>"
+        from voice.minutes import MinutesKeeper
+        mk = MinutesKeeper()
+        for line in body.splitlines():
+            mk.add_utterance(line)
+        saved = mk.finalize()
+        return False, f"Saved minutes -> {saved['desktop_path']} ({saved['counts']})"
     return False, None
 
 

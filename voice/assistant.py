@@ -398,6 +398,54 @@ class NovaVoiceAssistant:
             {"type": "object", "properties": {"vault_path": {"type": "string"}, "rel_path": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"}}, "required": ["vault_path", "rel_path", "content"], "additionalProperties": False},
             self._handle_obsidian_write,
         ))
+        self.registry.register(Skill(
+            "discover_system_tools",
+            "Scan installed CLI binaries (nmap, ffmpeg, sox, etc.) and macOS apps and index their flags.",
+            {"type": "object", "properties": {"include_help": {"type": "boolean"}}, "additionalProperties": False},
+            self._handle_discover_system_tools,
+        ))
+        self.registry.register(Skill(
+            "mcp_list_tools",
+            "List tools exposed by a registered MCP server.",
+            {"type": "object", "properties": {"server_name": {"type": "string"}}, "required": ["server_name"], "additionalProperties": False},
+            self._handle_mcp_list_tools,
+        ))
+        self.registry.register(Skill(
+            "mcp_call_tool",
+            "Invoke a tool on a registered MCP server (Arbiter-gated).",
+            {"type": "object", "properties": {"server_name": {"type": "string"}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["server_name", "tool_name"], "additionalProperties": False},
+            self._handle_mcp_call_tool,
+        ))
+        self.registry.register(Skill(
+            "discover_audio_studios",
+            "Discover installed audio tools (ffmpeg, ffprobe, sox) and studio apps (ACE Studio, Logic, Reaper).",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            self._handle_discover_audio_studios,
+        ))
+        self.registry.register(Skill(
+            "probe_audio_file",
+            "Inspect audio stream metadata and duration via ffprobe/afinfo.",
+            {"type": "object", "properties": {"audio_path": {"type": "string"}}, "required": ["audio_path"], "additionalProperties": False},
+            self._handle_probe_audio_file,
+        ))
+        self.registry.register(Skill(
+            "process_audio_file",
+            "Apply audio EQ/filters, loudness normalization, or format conversion via ffmpeg (Arbiter-gated).",
+            {"type": "object", "properties": {"input_path": {"type": "string"}, "output_path": {"type": "string"}, "audio_filter": {"type": "string"}, "normalize": {"type": "boolean"}, "sample_rate": {"type": "integer"}}, "required": ["input_path", "output_path"], "additionalProperties": False},
+            self._handle_process_audio_file,
+        ))
+        self.registry.register(Skill(
+            "self_inspect",
+            "Inspect Nova-Claw's own codebase, test modules, active model, and Arbiter metrics.",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            self._handle_self_inspect,
+        ))
+        self.registry.register(Skill(
+            "self_patch",
+            "Apply an exact edit inside Nova-Claw, run unittest, and auto-rollback if tests fail.",
+            {"type": "object", "properties": {"relative_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "test_modules": {"type": "array"}}, "required": ["relative_path", "old_string", "new_string"], "additionalProperties": False},
+            self._handle_self_patch,
+        ))
         index_store = IndexStore()
         for definition in self.registry.list_definitions():
             function = definition["function"]
@@ -530,6 +578,68 @@ class NovaVoiceAssistant:
             target_resource=f"{vault_path}/{rel_path}",
         )
         return json.dumps(res, indent=2)
+
+    def _handle_discover_system_tools(self, include_help: bool = True) -> str:
+        from skills.system_discovery import discover_system_tools
+        return json.dumps(discover_system_tools(include_help=include_help), indent=2)
+
+    def _handle_mcp_list_tools(self, server_name: str) -> str:
+        from core.mcp_client import list_mcp_tools
+        return json.dumps(list_mcp_tools(server_name), indent=2)
+
+    def _handle_mcp_call_tool(self, server_name: str, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
+        from core.mcp_client import call_mcp_tool
+        res = self._run_with_arbiter_gate(
+            "mcp_call_tool",
+            "mcp_call",
+            {"server_name": server_name, "tool_name": tool_name, "arguments": arguments or {}},
+            lambda: call_mcp_tool(server_name, tool_name, arguments),
+            idempotent=False,
+            target_resource=f"{server_name}/{tool_name}",
+        )
+        return json.dumps(res, indent=2)
+
+    def _handle_discover_audio_studios(self) -> str:
+        from skills.audio_studio import discover_audio_studios
+        return json.dumps(discover_audio_studios(), indent=2)
+
+    def _handle_probe_audio_file(self, audio_path: str) -> str:
+        denied = self._check_perm("file_read", path=audio_path)
+        if denied:
+            return denied
+        from skills.audio_studio import probe_audio_file
+        return json.dumps(probe_audio_file(audio_path), indent=2)
+
+    def _handle_process_audio_file(self, input_path: str, output_path: str, audio_filter: str = "", normalize: bool = False, sample_rate: Optional[int] = None) -> str:
+        denied = self._check_perm("file_write", path=output_path)
+        if denied:
+            return denied
+        from skills.audio_studio import process_audio_file
+        res = self._run_with_arbiter_gate(
+            "process_audio_file",
+            "audio_render",
+            {"input": input_path, "output": output_path, "filter": audio_filter, "normalize": normalize},
+            lambda: process_audio_file(input_path, output_path, audio_filter=audio_filter, normalize=normalize, sample_rate=sample_rate),
+            idempotent=True,
+            target_resource=output_path,
+        )
+        return json.dumps(res, indent=2)
+
+    def _handle_self_inspect(self) -> str:
+        from core.self_improve import self_inspect
+        from core.supervisor import get_active_supervisor
+        sup = get_active_supervisor()
+        return json.dumps(self_inspect(arbiter=getattr(sup, "arbiter", None)), indent=2)
+
+    def _handle_self_patch(self, relative_path: str, old_string: str, new_string: str, test_modules: Optional[List[str]] = None) -> str:
+        from core.self_improve import self_patch_with_gate
+        from core.supervisor import get_active_supervisor
+        sup = get_active_supervisor()
+        mods = tuple(test_modules) if test_modules else ("test_config_import",)
+        return json.dumps(
+            self_patch_with_gate(relative_path, old_string, new_string, test_modules=mods, arbiter=getattr(sup, "arbiter", None)),
+            indent=2,
+        )
 
     def _handle_terminal_command(
         self,

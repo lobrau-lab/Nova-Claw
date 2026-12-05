@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PY="${DEEPCLAW_PYTHON:-$ROOT/venv/bin/python}"
+exec "$PY" "$ROOT/nova.py" config "$@"

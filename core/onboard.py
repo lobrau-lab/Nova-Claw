@@ -181,3 +181,52 @@ def run_onboard(
         "config": onboard_payload,
         "obsidian_sync": synced_vaults,
     }
+
+
+def save_last_run_defaults(
+    *,
+    last_input: str = "",
+    last_output: str = "",
+    onboard_path: Optional[Path] = None,
+    last_run_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Capture current model/backend/tuning/permissions and last I/O into defaults."""
+    fastest = apply_fastest_accurate_tuning(config.DEFAULT_MODEL, persist=True)
+    perms = PermissionStore()
+    payload = {
+        "backend": config.MODEL_BACKEND,
+        "model": config.DEFAULT_MODEL,
+        "goal": "fastest_accurate",
+        "tuning": fastest,
+        "obsidian_vaults": [str(v) for v in getattr(config, "OBSIDIAN_VAULTS", [])],
+        "global_permissions": perms.data["global"],
+        "workspaces": perms.data["workspaces"],
+        "last_input": last_input[:500],
+        "last_output": last_output[:500],
+    }
+    save_onboard_config(payload, onboard_path)
+    lr_path = Path(last_run_path or config.LAST_RUN_STATE_PATH).expanduser()
+    lr_path.parent.mkdir(parents=True, exist_ok=True)
+    lr_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def show_all_config() -> Dict[str, Any]:
+    return {
+        "onboard_config": load_onboard_config(),
+        "permissions": PermissionStore().summary(),
+        "active_model": config.DEFAULT_MODEL,
+        "active_backend": config.MODEL_BACKEND,
+        "servers": discover_inference_servers(),
+        "obsidian_vaults": [str(v) for v in getattr(config, "OBSIDIAN_VAULTS", [])],
+    }
+
+
+def reset_all_config(*, prefer_google: bool = False) -> Dict[str, Any]:
+    """Reset all persisted config files (onboard, permissions, model_state) to recommended defaults."""
+    for p in (config.ONBOARD_CONFIG_PATH, config.PERMISSIONS_PATH, config.MODEL_STATE_PATH):
+        try:
+            Path(p).expanduser().unlink(missing_ok=True)
+        except Exception:
+            pass
+    return run_onboard(interactive=False, apply_defaults=True, prefer_google=prefer_google)

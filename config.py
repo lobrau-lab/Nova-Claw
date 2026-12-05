@@ -76,6 +76,8 @@ OBSIDIAN_VAULTS = [
     for p in os.getenv("NOVA_OBSIDIAN_VAULTS", "").split(os.pathsep)
     if p.strip()
 ]
+MCP_SERVERS_PATH = Path(os.getenv("NOVA_MCP_SERVERS", str(APP_DIR / "mcp_servers.json"))).expanduser()
+LAST_RUN_STATE_PATH = Path(os.getenv("NOVA_LAST_RUN_STATE", str(APP_DIR / "last_run_state.json"))).expanduser()
 INDEX_DB_PATH = Path(os.getenv("NOVA_INDEX_DB", str(APP_DIR / "nova_index.db"))).expanduser()
 
 # +5% Tightened Constraint Factor (0.95 ceiling / 1.05 reserve)
