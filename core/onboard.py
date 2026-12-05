@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+core/onboard.py — Interactive & scriptable `claw onboard` setup wizard.
+
+Configures:
+- Inference server/backend (embedded, omlx, mlx, ollama)
+- Recommended "fastest accurate" base model (with optional official Google/Kaggle Gemma preference)
+- Global tool privileges (web_search, file_read, file_write, file_edit, shell_exec)
+- Assigned workspaces & per-workspace permissions vs. global permissions
+- Obsidian vault paths & initial 2nd-brain FTS5 sync
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import config
+from core.model_discovery import (
+    apply_fastest_accurate_tuning,
+    discover_inference_servers,
+    recommend_best_model,
+)
+from core.model_manager import select_and_tune_model
+from core.permissions import DEFAULT_GLOBAL_PERMISSIONS, DEFAULT_WORKSPACE_PERMISSIONS, PermissionStore
+from skills.obsidian_brain import discover_obsidian_vaults, sync_obsidian_vault
+
+
+def load_onboard_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg_path = Path(path or config.ONBOARD_CONFIG_PATH).expanduser()
+    if not cfg_path.exists():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_onboard_config(data: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    cfg_path = Path(path or config.ONBOARD_CONFIG_PATH).expanduser()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return cfg_path
+
+
+def apply_onboard_defaults(
+    *,
+    onboard_path: Optional[Path] = None,
+    permissions_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Apply saved onboarding defaults & workspace permissions at CLI startup."""
+    data = load_onboard_config(onboard_path)
+    if data.get("backend"):
+        config.MODEL_BACKEND = str(data["backend"]).lower()
+    if data.get("model"):
+        config.DEFAULT_MODEL = str(data["model"])
+        config.EMBEDDED_MODEL = str(data["model"])
+        config.MLX_MODEL_PATH = str(data["model"])
+    if isinstance(data.get("obsidian_vaults"), list):
+        resolved_vaults = [Path(v).expanduser().resolve() for v in data["obsidian_vaults"] if str(v).strip()]
+        config.OBSIDIAN_VAULTS = resolved_vaults
+    PermissionStore(permissions_path).apply_to_config()
+    return data
+
+
+def _ask_bool(prompt: str, default: bool, input_fn: Callable[[str], str], output_fn: Callable[[str], Any]) -> bool:
+    suffix = "Y/n" if default else "y/N"
+    ans = (input_fn(f"{prompt} [{suffix}]: ") or "").strip().lower()
+    if not ans:
+        return default
+    if ans in ("y", "yes", "1", "true"):
+        return True
+    if ans in ("n", "no", "0", "false"):
+        return False
+    output_fn(f"  Using default ({'yes' if default else 'no'}).")
+    return default
+
+
+def run_onboard(
+    *,
+    interactive: bool = True,
+    apply_defaults: bool = False,
+    prefer_google: bool = False,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], Any] = print,
+    onboard_path: Optional[Path] = None,
+    permissions_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run the `claw onboard` setup flow and persist defaults."""
+    servers = discover_inference_servers()
+    rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=prefer_google, servers=servers)
+    vaults = discover_obsidian_vaults()
+    perms = PermissionStore(permissions_path)
+
+    if interactive and not apply_defaults:
+        output_fn("=== Nova-Claw Onboarding (`claw onboard`) ===")
+        hw = rec["hardware"]
+        output_fn(
+            f"Hardware: {hw['os']} ({hw['arch']}) · {hw['avail_ram_mb']:.0f} MB free+inactive / {hw['total_ram_mb']:.0f} MB UMA"
+        )
+        output_fn("Detected inference servers:")
+        for s in servers:
+            models_preview = ", ".join(s["models"][:3]) if s["models"] else "none"
+            output_fn(f"  - {s['backend']:<10} [{s['status']}] {s['endpoint']} (models: {models_preview})")
+
+        backend_ans = (
+            input_fn(f"Inference server/backend [{rec['recommended_backend']}]: ") or ""
+        ).strip().lower()
+        chosen_backend = backend_ans or str(rec["recommended_backend"])
+
+        use_google = _ask_bool("Prefer official Google/Gemma base model when available?", prefer_google, input_fn, output_fn)
+        if use_google != prefer_google:
+            rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=use_google, servers=servers)
+
+        model_ans = (input_fn(f"Default model [{rec['recommended_model']}]: ") or "").strip()
+        chosen_model = model_ans or str(rec["recommended_model"])
+
+        output_fn("\nGlobal tool privileges (apply outside assigned workspaces):")
+        for cap in ("web_search", "file_read", "file_write", "file_edit", "shell_exec", "obsidian_read", "obsidian_write"):
+            cur_val = bool(perms.data["global"].get(cap, DEFAULT_GLOBAL_PERMISSIONS.get(cap, True)))
+            perms.set_global(cap, _ask_bool(f"  Allow global {cap}?", cur_val, input_fn, output_fn), persist=False)
+
+        ws_raw = (
+            input_fn("\nAssign workspace directories (comma-separated, blank to keep current): ") or ""
+        ).strip()
+        for item in [p.strip() for p in ws_raw.split(",") if p.strip()]:
+            ws_perms = dict(DEFAULT_WORKSPACE_PERMISSIONS)
+            output_fn(f"  Permissions for workspace '{item}':")
+            for cap in ("file_read", "file_write", "file_edit", "shell_exec", "web_search"):
+                ws_perms[cap] = _ask_bool(f"    Allow {cap} in {item}?", ws_perms[cap], input_fn, output_fn)
+            approved = perms.assign_workspace(item, ws_perms, persist=False)
+            if approved is None:
+                output_fn(f"    Skipped '{item}' (too broad or restricted system path).")
+
+        default_vault_str = ", ".join(str(v) for v in vaults)
+        vault_raw = (
+            input_fn(f"\nObsidian vault paths (comma-separated) [{default_vault_str or 'none'}]: ") or ""
+        ).strip()
+        chosen_vaults = (
+            [str(Path(v.strip()).expanduser().resolve()) for v in vault_raw.split(",") if v.strip()]
+            if vault_raw
+            else [str(v) for v in vaults]
+        )
+        sync_now = bool(chosen_vaults) and _ask_bool("Index Obsidian .md notes into 2nd-brain index now?", True, input_fn, output_fn)
+    else:
+        chosen_backend = str(rec["recommended_backend"])
+        chosen_model = str(rec["recommended_model"])
+        chosen_vaults = [str(v) for v in vaults]
+        sync_now = bool(chosen_vaults)
+
+    perms.save()
+    perms.apply_to_config()
+
+    tuned = select_and_tune_model(chosen_model, backend=chosen_backend, persist=True)
+    fastest = apply_fastest_accurate_tuning(tuned["model_name"], persist=True)
+
+    synced_vaults: List[Dict[str, Any]] = []
+    if sync_now:
+        for vp in chosen_vaults:
+            try:
+                synced_vaults.append(sync_obsidian_vault(vp))
+            except Exception as exc:
+                synced_vaults.append({"vault": vp, "error": str(exc)})
+
+    onboard_payload = {
+        "backend": chosen_backend,
+        "model": tuned["model_name"],
+        "goal": "fastest_accurate",
+        "tuning": fastest,
+        "obsidian_vaults": chosen_vaults,
+        "global_permissions": perms.data["global"],
+        "workspaces": perms.data["workspaces"],
+    }
+    saved_path = save_onboard_config(onboard_payload, onboard_path)
+    config.OBSIDIAN_VAULTS = [Path(v) for v in chosen_vaults]
+    return {
+        "onboard_path": str(saved_path),
+        "permissions_path": str(perms.path),
+        "recommendation": rec,
+        "config": onboard_payload,
+        "obsidian_sync": synced_vaults,
+    }

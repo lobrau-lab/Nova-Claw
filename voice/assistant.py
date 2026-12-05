@@ -35,8 +35,16 @@ from skills.registry import SkillRegistry, Skill
 from skills.author import SkillAuthor
 from skills.omp_hermes_suite import register_omp_hermes_skills
 from skills.local_dev_suite import register_local_dev_skills
+from skills.obsidian_brain import (
+    discover_obsidian_vaults,
+    read_obsidian_note,
+    search_obsidian_notes,
+    sync_obsidian_vault,
+    write_obsidian_note,
+)
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
 from core.model_router import route_model
+from core.permissions import PermissionStore
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -291,7 +299,7 @@ class NovaVoiceAssistant:
                 },
                 "required": ["query"]
             },
-            handler=lambda query: execute_web_search(query)
+            handler=self._handle_web_search
         ))
 
         # 9. System Maintenance Tool
@@ -366,6 +374,30 @@ class NovaVoiceAssistant:
                 IndexStore().search(query, index=index, category=category or None, limit=limit), indent=2, default=str
             ),
         ))
+        self.registry.register(Skill(
+            "obsidian_sync",
+            "Discover or crawl an Obsidian vault's .md notes into the 2nd-brain FTS5 index.",
+            {"type": "object", "properties": {"vault_path": {"type": "string"}, "force": {"type": "boolean"}}, "additionalProperties": False},
+            self._handle_obsidian_sync,
+        ))
+        self.registry.register(Skill(
+            "obsidian_search",
+            "Search indexed Obsidian 2nd-brain notes by keyword, tag, or topic.",
+            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["query"], "additionalProperties": False},
+            self._handle_obsidian_search,
+        ))
+        self.registry.register(Skill(
+            "obsidian_read",
+            "Read a Markdown note from an Obsidian vault with parsed frontmatter, tags, and wikilinks.",
+            {"type": "object", "properties": {"vault_path": {"type": "string"}, "rel_path": {"type": "string"}}, "required": ["vault_path", "rel_path"], "additionalProperties": False},
+            self._handle_obsidian_read,
+        ))
+        self.registry.register(Skill(
+            "obsidian_write",
+            "Create, update, or append a Markdown note inside an Obsidian vault and update the index.",
+            {"type": "object", "properties": {"vault_path": {"type": "string"}, "rel_path": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"}}, "required": ["vault_path", "rel_path", "content"], "additionalProperties": False},
+            self._handle_obsidian_write,
+        ))
         index_store = IndexStore()
         for definition in self.registry.list_definitions():
             function = definition["function"]
@@ -377,6 +409,44 @@ class NovaVoiceAssistant:
     def _approve_external_action(self, action: str, details: str = "") -> bool:
         return self.approval_gate.approve(action, details)
 
+    def _check_perm(self, capability: str, path: Optional[Union[str, Path]] = None) -> Optional[str]:
+        allowed, reason = PermissionStore().check(capability, path=path)
+        return None if allowed else reason
+
+    def _handle_web_search(self, query: str) -> str:
+        denied = self._check_perm("web_search")
+        if denied:
+            return denied
+        return execute_web_search(query)
+
+    def _handle_obsidian_sync(self, vault_path: str = "", force: bool = False) -> str:
+        denied = self._check_perm("obsidian_read", path=vault_path or None)
+        if denied:
+            return denied
+        targets = [Path(vault_path)] if vault_path.strip() else discover_obsidian_vaults()
+        if not targets:
+            return "No Obsidian vaults found. Pass vault_path or run `claw onboard`."
+        results = [sync_obsidian_vault(v, force=force) for v in targets]
+        return json.dumps(results, indent=2)
+
+    def _handle_obsidian_search(self, query: str, limit: int = 8) -> str:
+        denied = self._check_perm("obsidian_read")
+        if denied:
+            return denied
+        return json.dumps(search_obsidian_notes(query, limit=limit), indent=2, default=str)
+
+    def _handle_obsidian_read(self, vault_path: str, rel_path: str) -> str:
+        denied = self._check_perm("obsidian_read", path=vault_path)
+        if denied:
+            return denied
+        return json.dumps(read_obsidian_note(vault_path, rel_path), indent=2, default=str)
+
+    def _handle_obsidian_write(self, vault_path: str, rel_path: str, content: str, append: bool = False) -> str:
+        denied = self._check_perm("obsidian_write", path=vault_path)
+        if denied:
+            return denied
+        return json.dumps(write_obsidian_note(vault_path, rel_path, content, append=append), indent=2)
+
     def _handle_terminal_command(
         self,
         command: str,
@@ -384,6 +454,9 @@ class NovaVoiceAssistant:
         timeout: int = config.DEFAULT_COMMAND_TIMEOUT_SECONDS,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
+        denied = self._check_perm("shell_exec", path=workdir or Path.cwd())
+        if denied:
+            return denied
         res = self.governor.run(command, working_directory=workdir, timeout=timeout, cancel_event=cancel_event)
         out = (res.stdout or "").strip()
         err = (res.stderr or "").strip()
@@ -393,7 +466,11 @@ class NovaVoiceAssistant:
         return combined or "[Command completed with no output]"
 
     def _handle_read_file(self, path: str, offset: int = 1, limit: int = 190) -> str:
-        p = validate_workspace_path(Path(path).expanduser(), operation="read")
+        raw_p = Path(path).expanduser()
+        denied = self._check_perm("file_read", path=raw_p)
+        if denied:
+            return denied
+        p = validate_workspace_path(raw_p, operation="read")
         if not p.is_file():
             return f"Error: File not found: {p}"
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -408,13 +485,20 @@ class NovaVoiceAssistant:
         if not raw_path.is_absolute() and len(raw_path.parts) == 1 and raw_path.suffix.lower() in (".md", ".txt", ".note", ""):
             dest_dir = config.ensure_desktop_storage_dir()
             raw_path = dest_dir / (raw_path.name if raw_path.suffix else f"{raw_path.name}.md")
+        denied = self._check_perm("file_write", path=raw_path)
+        if denied:
+            return denied
         p = validate_workspace_path(raw_path, operation="write")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} bytes to {p}"
 
     def _handle_edit_file(self, path: str, old_string: str, new_string: str) -> str:
-        p = validate_workspace_path(Path(path).expanduser(), operation="edit")
+        raw_p = Path(path).expanduser()
+        denied = self._check_perm("file_edit", path=raw_p)
+        if denied:
+            return denied
+        p = validate_workspace_path(raw_p, operation="edit")
         if not p.is_file():
             return f"Error: File not found: {p}"
         text = p.read_text(encoding="utf-8")

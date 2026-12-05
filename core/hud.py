@@ -287,12 +287,13 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
     if stripped == "/help":
         return False, (
             "HUD commands:\n"
-            "  /model [name|list]  Switch or list curated models\n"
-            "  /note <text>        Save a note to Desktop notes\n"
-            "  /status             Show RAM, model, lease & job status\n"
-            "  /jobs               List recent governor jobs\n"
-            "  /clear, /new        Clear conversation history\n"
-            "  /exit               Quit HUD"
+            "  /model [name|list|servers|auto|backend <name>]  Manage models & servers\n"
+            "  /obsidian [sync|search <q>]                     Sync/search Obsidian 2nd brain\n"
+            "  /note <text>                                    Save a note to Desktop notes\n"
+            "  /status                                         Show RAM, model, lease & job status\n"
+            "  /jobs                                           List recent governor jobs\n"
+            "  /clear, /new                                    Clear conversation history\n"
+            "  /exit                                           Quit HUD"
         )
     if stripped in ("/clear", "/new"):
         agent.reset_history()
@@ -335,6 +336,31 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
                 for key, info in config.MODEL_CATALOG.items()
             ]
             return False, "\n".join(lines)
+        if arg == "servers":
+            from core.model_discovery import discover_inference_servers
+            return False, "\n".join(
+                f"{'★' if s['backend'] == getattr(agent.residency, 'backend', config.MODEL_BACKEND) else ' '} {s['backend']}: {s['status']} ({s['endpoint']})"
+                for s in discover_inference_servers()
+            )
+        if arg == "auto":
+            from core.model_discovery import apply_fastest_accurate_tuning, recommend_best_model
+            from core.model_manager import select_and_tune_model
+            rec = recommend_best_model(goal="fastest_accurate")
+            tuned = select_and_tune_model(rec["recommended_model"], backend=rec["recommended_backend"])
+            apply_fastest_accurate_tuning(tuned["model_name"], persist=True)
+            if hasattr(agent.residency, "switch_model"):
+                agent.residency.switch_model(tuned["model_name"], tuned.get("backend"))
+            return False, f"Auto-selected (fastest accurate): {tuned['model_name']} [{tuned.get('backend')}]"
+        if arg.startswith("backend "):
+            new_backend = arg.partition(" ")[2].strip().lower()
+            if new_backend not in ("embedded", "omlx", "mlx", "ollama"):
+                return False, "Usage: /model backend <embedded|omlx|mlx|ollama>"
+            from core.model_manager import select_and_tune_model
+            cur_model = getattr(agent.residency, "model_name", config.DEFAULT_MODEL)
+            tuned = select_and_tune_model(cur_model, backend=new_backend)
+            if hasattr(agent.residency, "switch_model"):
+                agent.residency.switch_model(tuned["model_name"], new_backend)
+            return False, f"Switched inference backend -> {new_backend} ({tuned['model_name']})"
         from core.model_manager import select_and_tune_model
         tuned = select_and_tune_model(arg)
         if hasattr(agent.residency, "switch_model"):
@@ -342,6 +368,22 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
         else:
             agent.residency.model_name = tuned["model_name"]
         return False, f"Switched & auto-tuned model -> {tuned['model_name']} ({tuned['family']})"
+    if stripped == "/obsidian" or stripped.startswith("/obsidian "):
+        arg = stripped.partition(" ")[2].strip()
+        from skills.obsidian_brain import discover_obsidian_vaults, search_obsidian_notes, sync_obsidian_vault
+        if not arg or arg == "sync":
+            vaults = discover_obsidian_vaults()
+            if not vaults:
+                return False, "No Obsidian vaults found. Run `claw onboard` to set one."
+            res = [sync_obsidian_vault(v) for v in vaults]
+            return False, "\n".join(f"Synced {r['vault']}: {r['indexed']} indexed / {r['total_notes']} total" for r in res)
+        if arg.startswith("search "):
+            q = arg.partition(" ")[2].strip()
+            hits = search_obsidian_notes(q, limit=5)
+            if not hits:
+                return False, f"No Obsidian notes matched '{q}'."
+            return False, "\n".join(f"- {h.get('title')} ({h.get('source')})" for h in hits)
+        return False, "Usage: /obsidian [sync|search <query>]"
     return False, None
 
 

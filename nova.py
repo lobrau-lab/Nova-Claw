@@ -31,9 +31,17 @@ from core.model_manager import (
     download_model_weights,
 )
 from core.hud import run_hud
+from core.model_discovery import (
+    apply_fastest_accurate_tuning,
+    discover_inference_servers,
+    download_official_google_model,
+    recommend_best_model,
+)
+from core.onboard import apply_onboard_defaults, load_onboard_config, run_onboard
 from core.static_router import save_note_to_desktop
 from core.workspace import register_launch_workspace
 from memory.compactor import ContinuousCompactor
+from skills.obsidian_brain import discover_obsidian_vaults, search_obsidian_notes, sync_obsidian_vault
 from memory.db import MemoryStore
 from training.trainer import ModelTrainer
 from tools.system import clean_system_caches, get_system_health
@@ -146,10 +154,17 @@ def cmd_discard_task(task_id: str):
         print(f"Task {task_id} was not found or is still active.")
 
 
-def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optional[str] = None, extra_flags: Optional[List[str]] = None, revision: Optional[str] = None):
+def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optional[str] = None, extra_flags: Optional[List[str]] = None, revision: Optional[str] = None, prefer_google: bool = False):
     act = (action or "list").lower()
-    if act == "list":
-        print("\033[1;36m=== CURATED AUTO-TUNED MODEL FAMILIES ===\033[0m")
+    if act in ("list", "servers"):
+        print("\033[1;36m=== INFERENCE SERVERS ON DEVICE ===\033[0m")
+        for srv in discover_inference_servers():
+            active_mark = "★" if srv["backend"] == config.MODEL_BACKEND else " "
+            models_str = ", ".join(srv["models"][:4]) if srv["models"] else "none"
+            print(f"  {active_mark} [{srv['backend']:<8}] {srv['status']:<16} {srv['endpoint']} (models: {models_str})")
+        if act == "servers":
+            return
+        print("\n\033[1;36m=== CURATED AUTO-TUNED MODEL FAMILIES ===\033[0m")
         for key, info in config.MODEL_CATALOG.items():
             marker = "★ ACTIVE" if info["repo_id"] == config.DEFAULT_MODEL else " "
             print(f"  [{key:<8}] {info['repo_id']} {marker}")
@@ -160,6 +175,13 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
             print("\n\033[1;33m=== LOCALLY DISCOVERED MODELS ON DEVICE ===\033[0m")
             for item in local:
                 print(f"  • [{item['family'].upper():<8}] {item['name']} -> {item['path']}")
+        rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=prefer_google)
+        print(f"\n\033[1;32m★ Recommended (fastest accurate):\033[0m {rec['recommended_model']} via {rec['recommended_backend']}")
+        return
+
+    if act == "recommend":
+        rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=prefer_google)
+        print(json.dumps(rec, indent=2))
         return
 
     if act in ("select", "use", "tune"):
@@ -167,8 +189,14 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
             print("Error: specify a model family (gemma, qwen, deepseek, gpt-oss / get-oss) or repo ID.")
             return
         tuned = select_and_tune_model(target, backend=backend, persist=True)
-        print(f"\033[1;32m✔ Auto-tuned environment for model:\033[0m {tuned['model_name']}")
+        tuned = apply_fastest_accurate_tuning(tuned["model_name"], persist=True)
+        print(f"\033[1;32m✔ Auto-tuned (fastest accurate) for model:\033[0m {tuned['model_name']} [{config.MODEL_BACKEND}]")
         print(json.dumps(tuned, indent=2))
+        return
+
+    if act == "google-download":
+        res = download_official_google_model(target or "gemma4", revision=revision)
+        print(json.dumps(res, indent=2))
         return
 
     if act in ("download", "pull"):
@@ -372,7 +400,29 @@ def _execute_command(args: argparse.Namespace) -> None:
             backend=args.backend,
             extra_flags=config.parse_additional_flags(args.additional_flags),
             revision=args.model_revision,
+            prefer_google=getattr(args, "google", False),
         )
+    elif args.command == "onboard":
+        if getattr(args, "status", False):
+            print(json.dumps(load_onboard_config(), indent=2))
+        else:
+            res = run_onboard(
+                interactive=not getattr(args, "defaults", False),
+                apply_defaults=getattr(args, "defaults", False),
+                prefer_google=getattr(args, "google", False),
+            )
+            print(json.dumps(res, indent=2))
+    elif args.command == "obsidian":
+        act = getattr(args, "obsidian_action", "vaults")
+        if act == "vaults":
+            vaults = [str(v) for v in discover_obsidian_vaults()]
+            print(json.dumps({"vaults": vaults}, indent=2))
+        elif act == "sync":
+            targets = [Path(args.obsidian_target)] if getattr(args, "obsidian_target", None) else discover_obsidian_vaults()
+            print(json.dumps([sync_obsidian_vault(v) for v in targets], indent=2))
+        elif act == "search":
+            q = getattr(args, "obsidian_target", None) or ""
+            print(json.dumps(search_obsidian_notes(q), indent=2, default=str))
     elif args.command == "download-model":
         cmd_model(
             action="download",
@@ -428,10 +478,20 @@ def main():
     live_p.add_argument("--mode", choices=("hands-free", "push-to-talk"), default=None)
     _add_shared_runtime_flags(live_p)
 
-    model_p = subparsers.add_parser("model", help="Choose, auto-tune, list, or download models (gemma, qwen, deepseek, gpt-oss / get-oss)")
-    model_p.add_argument("action", nargs="?", choices=("list", "select", "use", "tune", "download", "pull"), default="list")
-    model_p.add_argument("target", nargs="?", default=None, help="Model family (gemma, qwen, deepseek, gpt-oss, get-oss) or repo ID")
+    model_p = subparsers.add_parser("model", help="Discover servers, recommend, auto-tune, list, or download models")
+    model_p.add_argument("action", nargs="?", choices=("list", "servers", "recommend", "select", "use", "tune", "download", "pull", "google-download"), default="list")
+    model_p.add_argument("target", nargs="?", default=None, help="Model family (gemma4, qwen3.5, deepseek, gpt-oss) or repo ID")
+    model_p.add_argument("--google", action="store_true", help="Prefer official Google/Gemma base models")
     _add_shared_runtime_flags(model_p)
+
+    onboard_p = subparsers.add_parser("onboard", help="Interactive setup wizard for server, model, tools, workspaces, and Obsidian")
+    onboard_p.add_argument("--defaults", action="store_true", help="Apply recommended fastest-accurate defaults non-interactively")
+    onboard_p.add_argument("--google", action="store_true", help="Prefer official Google/Gemma base model")
+    onboard_p.add_argument("--status", action="store_true", help="Print saved onboarding defaults")
+
+    obs_p = subparsers.add_parser("obsidian", help="Obsidian 2nd-brain vault discovery, sync, and search")
+    obs_p.add_argument("obsidian_action", nargs="?", choices=("vaults", "sync", "search"), default="vaults")
+    obs_p.add_argument("obsidian_target", nargs="?", default=None, help="Vault path (sync) or query (search)")
 
     dl_p = subparsers.add_parser("download-model", help="Download a model (gemma, qwen, deepseek, gpt-oss / get-oss) and auto-tune environment")
     dl_p.add_argument("target", type=str, help="Model family or Hugging Face repo ID")
@@ -467,6 +527,7 @@ def main():
     discard_p.add_argument("task_id", type=str, help="Agent task ID")
 
     args = parser.parse_args()
+    apply_onboard_defaults()
     register_launch_workspace(Path.cwd())
     # One supervisor per CLI process: Metal lease + SQLite writer + CAS memory.
     supervisor = None if os.getenv("NOVA_DISABLE_SUPERVISOR", "0") == "1" else get_supervisor()

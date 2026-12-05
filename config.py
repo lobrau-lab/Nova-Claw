@@ -69,6 +69,13 @@ MODELS_DIR = Path(os.getenv("NOVA_MODELS_DIR", str(DESKTOP_DIR / "DeepClaw_Model
 LOGS_DIR = APP_DIR / "logs"
 MEMORY_MARKDOWN_PATH = APP_DIR / "memory.md"
 MODEL_STATE_PATH = APP_DIR / "model_state.json"
+ONBOARD_CONFIG_PATH = Path(os.getenv("NOVA_ONBOARD_CONFIG", str(APP_DIR / "onboard_config.json"))).expanduser()
+PERMISSIONS_PATH = Path(os.getenv("NOVA_PERMISSIONS_PATH", str(APP_DIR / "permissions.json"))).expanduser()
+OBSIDIAN_VAULTS = [
+    Path(p).expanduser().resolve()
+    for p in os.getenv("NOVA_OBSIDIAN_VAULTS", "").split(os.pathsep)
+    if p.strip()
+]
 INDEX_DB_PATH = Path(os.getenv("NOVA_INDEX_DB", str(APP_DIR / "nova_index.db"))).expanduser()
 
 # +5% Tightened Constraint Factor (0.95 ceiling / 1.05 reserve)
