@@ -534,6 +534,66 @@ class ArbiterStore:
 
         return str(self.writer.submit_write(txn))
 
+    def list_outbox_effects(self, *, status: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+        def q(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM arbiter_outbox WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM arbiter_outbox ORDER BY id DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return self.writer.read(q)
+
+    def requeue_outbox_effect(self, outbox_id: int, *, now: Optional[float] = None) -> str:
+        """Explicitly move a RETRY_REQUIRED outbox effect back to PENDING for replay."""
+        ts = float(now if now is not None else time.time())
+
+        def txn(conn: sqlite3.Connection) -> str:
+            cur = conn.execute(
+                """
+                UPDATE arbiter_outbox
+                SET status = 'PENDING', worker_id = NULL, leased_until = NULL, updated_at = ?
+                WHERE id = ? AND status = 'RETRY_REQUIRED'
+                """,
+                (ts, int(outbox_id)),
+            )
+            if cur.rowcount != 1:
+                raise OutboxOwnershipError(
+                    f"outbox_id={outbox_id} is not in RETRY_REQUIRED state"
+                )
+            self._assert_single_row_change(conn, cur, f"requeue outbox row {outbox_id}")
+            return "PENDING"
+
+        return str(self.writer.submit_write(txn))
+
+    def fail_outbox_effect(self, outbox_id: int, *, reason: str = "", now: Optional[float] = None) -> str:
+        """Explicitly mark a RETRY_REQUIRED outbox effect as permanently FAILED."""
+        ts = float(now if now is not None else time.time())
+
+        def txn(conn: sqlite3.Connection) -> str:
+            cur = conn.execute(
+                """
+                UPDATE arbiter_outbox
+                SET status = 'FAILED', last_error = ?, worker_id = NULL, leased_until = NULL, updated_at = ?
+                WHERE id = ? AND status = 'RETRY_REQUIRED'
+                """,
+                (reason, ts, int(outbox_id)),
+            )
+            if cur.rowcount != 1:
+                raise OutboxOwnershipError(
+                    f"outbox_id={outbox_id} is not in RETRY_REQUIRED state"
+                )
+            self._assert_single_row_change(conn, cur, f"fail outbox row {outbox_id}")
+            return "FAILED"
+
+        return str(self.writer.submit_write(txn))
+
     # -- Crash Recovery & Observability -------------------------------------
 
     def recover_on_startup(self, *, now: Optional[float] = None) -> Dict[str, Any]:

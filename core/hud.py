@@ -289,6 +289,7 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             "HUD commands:\n"
             "  /model [name|list|servers|auto|backend <name>]  Manage models & servers\n"
             "  /obsidian [sync|search <q>]                     Sync/search Obsidian 2nd brain\n"
+            "  /outbox [list|retry <id>|fail <id>|metrics]     Inspect/dispose Arbiter outbox\n"
             "  /note <text>                                    Save a note to Desktop notes\n"
             "  /status                                         Show RAM, model, lease & job status\n"
             "  /jobs                                           List recent governor jobs\n"
@@ -384,6 +385,28 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
                 return False, f"No Obsidian notes matched '{q}'."
             return False, "\n".join(f"- {h.get('title')} ({h.get('source')})" for h in hits)
         return False, "Usage: /obsidian [sync|search <query>]"
+    if stripped == "/outbox" or stripped.startswith("/outbox "):
+        arg = stripped.partition(" ")[2].strip()
+        from core.supervisor import get_active_supervisor
+        sup = get_active_supervisor()
+        if sup is None or not hasattr(sup, "arbiter"):
+            return False, "Supervisor Arbiter is not active."
+        if not arg or arg == "list":
+            rows = sup.arbiter.list_outbox_effects(limit=10)
+            if not rows:
+                return False, "Arbiter outbox is empty."
+            return False, "\n".join(
+                f"#{r['id']} [{r['status']}] {r['effect_type']} key={r['idempotency_key']}" for r in rows
+            )
+        if arg == "metrics":
+            return False, json.dumps(sup.arbiter.get_metrics(), indent=2)
+        if arg.startswith("retry "):
+            oid = int(arg.partition(" ")[2].strip())
+            return False, f"Outbox #{oid} -> {sup.arbiter.requeue_outbox_effect(oid)}"
+        if arg.startswith("fail "):
+            oid = int(arg.partition(" ")[2].strip())
+            return False, f"Outbox #{oid} -> {sup.arbiter.fail_outbox_effect(oid, reason='operator_failed')}"
+        return False, "Usage: /outbox [list|retry <id>|fail <id>|metrics]"
     return False, None
 
 

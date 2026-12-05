@@ -227,6 +227,51 @@ class ArbiterOutboxTests(unittest.TestCase):
         self.assertEqual(metrics["rollback_rate"], 1.0)
         self.assertEqual(metrics["outbox_counts"], {"RETRY_REQUIRED": 1})
 
+    def test_explicit_retry_required_disposition_and_supervisor_assistant_wiring(self):
+        from unittest.mock import patch
+        import config
+        from core.supervisor import Supervisor
+        from voice.assistant import NovaVoiceAssistant
+
+        sock_path = Path(self._tmp.name) / "sup.sock"
+        db_path = Path(self._tmp.name) / "sup.db"
+        sup = Supervisor(db_path=db_path, socket_path=sock_path)
+        try:
+            self.assertIsNotNone(sup.arbiter)
+            self.assertIn("arbiter", sup.status())
+
+            # Inject a failing effect through NovaVoiceAssistant._run_with_arbiter_gate -> RETRY_REQUIRED
+            with patch("core.supervisor.get_active_supervisor", return_value=sup), \
+                 patch.object(config, "DB_PATH", db_path):
+                assistant = NovaVoiceAssistant.__new__(NovaVoiceAssistant)
+                with self.assertRaises(RuntimeError):
+                    assistant._run_with_arbiter_gate(
+                        "obsidian_write",
+                        "obsidian_write",
+                        {"rel_path": "Note.md"},
+                        lambda: (_ for _ in ()).throw(RuntimeError("disk full")),
+                    )
+
+                retry_rows = sup.arbiter.list_outbox_effects(status="RETRY_REQUIRED")
+                self.assertEqual(len(retry_rows), 1)
+                oid = retry_rows[0]["id"]
+
+                # Explicit human/policy disposition: requeue -> PENDING, or fail -> FAILED
+                self.assertEqual(sup.arbiter.requeue_outbox_effect(oid), "PENDING")
+                self.assertEqual(sup.arbiter.get_outbox_item(oid)["status"], "PENDING")
+
+                # Successful gated call promotes epoch and delivers outbox item
+                out = assistant._run_with_arbiter_gate(
+                    "obsidian_write",
+                    "obsidian_write",
+                    {"rel_path": "Note2.md"},
+                    lambda: {"ok": True},
+                )
+                self.assertEqual(out, {"ok": True})
+                self.assertEqual(sup.arbiter.get_epoch(), 2)
+        finally:
+            sup.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

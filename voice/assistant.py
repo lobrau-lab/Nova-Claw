@@ -361,7 +361,7 @@ class NovaVoiceAssistant:
                 "category": {"type": "string"}, "title": {"type": "string"}, "abstract": {"type": "string"},
                 "findings": {"type": "string"}, "sources": {"type": "array"}, "limitations": {"type": "string"},
             }, "required": ["category", "title", "abstract", "findings", "sources"], "additionalProperties": False},
-            save_research_report,
+            self._handle_save_research_report,
         ))
         self.registry.register(Skill(
             "search_index",
@@ -413,6 +413,48 @@ class NovaVoiceAssistant:
         allowed, reason = PermissionStore().check(capability, path=path)
         return None if allowed else reason
 
+    def _run_with_arbiter_gate(
+        self,
+        action_name: str,
+        effect_type: str,
+        payload: Dict[str, Any],
+        fn: Any,
+        *,
+        idempotent: bool = False,
+    ) -> Any:
+        from core.supervisor import get_active_supervisor
+        sup = get_active_supervisor()
+        if sup is None or not hasattr(sup, "arbiter"):
+            return fn()
+        import uuid
+        from core.arbiter import CandidateDelta, EffectIntent
+        base_epoch, cur_state = sup.arbiter.get_state()
+        cand_id = f"{action_name}-{uuid.uuid4().hex[:8]}"
+        cand = CandidateDelta(
+            candidate_id=cand_id,
+            base_epoch=base_epoch,
+            new_state={**cur_state, "last_action": action_name, "last_candidate_id": cand_id},
+            intents=(EffectIntent(effect_type=effect_type, payload=payload, idempotent=idempotent),),
+        )
+        promo = sup.arbiter.promote_candidate(
+            cand,
+            invariant_fn=lambda _cur, c: (bool(c.new_state.get("last_action")), "constraint_violation: empty_action"),
+        )
+        if promo.status != "PROMOTED":
+            raise RuntimeError(f"Arbiter rejected {action_name}: {promo.status} ({promo.reason})")
+        worker_id = f"nova-{os.getpid()}"
+        claimed = sup.arbiter.claim_outbox_effects(worker_id, limit=5)
+        target_row = next((r for r in claimed if r["id"] in promo.outbox_ids), None)
+        try:
+            result = fn()
+        except Exception as exc:
+            if target_row is not None:
+                sup.arbiter.complete_outbox_effect(target_row["id"], worker_id, success=False, error=str(exc))
+            raise
+        if target_row is not None:
+            sup.arbiter.complete_outbox_effect(target_row["id"], worker_id, success=True)
+        return result
+
     def _handle_web_search(self, query: str) -> str:
         denied = self._check_perm("web_search")
         if denied:
@@ -441,11 +483,27 @@ class NovaVoiceAssistant:
             return denied
         return json.dumps(read_obsidian_note(vault_path, rel_path), indent=2, default=str)
 
+    def _handle_save_research_report(self, **kwargs: Any) -> Any:
+        return self._run_with_arbiter_gate(
+            "save_research_report",
+            "research_write",
+            {"category": kwargs.get("category", ""), "title": kwargs.get("title", "")},
+            lambda: save_research_report(**kwargs),
+            idempotent=False,
+        )
+
     def _handle_obsidian_write(self, vault_path: str, rel_path: str, content: str, append: bool = False) -> str:
         denied = self._check_perm("obsidian_write", path=vault_path)
         if denied:
             return denied
-        return json.dumps(write_obsidian_note(vault_path, rel_path, content, append=append), indent=2)
+        res = self._run_with_arbiter_gate(
+            "obsidian_write",
+            "obsidian_write",
+            {"vault_path": vault_path, "rel_path": rel_path, "append": append},
+            lambda: write_obsidian_note(vault_path, rel_path, content, append=append),
+            idempotent=False,
+        )
+        return json.dumps(res, indent=2)
 
     def _handle_terminal_command(
         self,

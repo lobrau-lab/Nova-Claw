@@ -1334,10 +1334,16 @@ class Supervisor:
             self.start()
         self.writer = SqliteWriterActor(db_path=db_path)
         self.memory = CASMemoryStore(self.writer, vector_dim=vector_dim)
+        from core.arbiter import ArbiterStore
+        self.arbiter = ArbiterStore(self.writer)
+        if auto_start:
+            self.arbiter.recover_on_startup()
         self.cache = CapabilityCache()
 
     def start(self) -> "Supervisor":
         self.lease.start()
+        if hasattr(self, "arbiter"):
+            self.arbiter.recover_on_startup()
         return self
 
     @property
@@ -1351,6 +1357,7 @@ class Supervisor:
         return {
             "mode": self.mode,
             "capability_key": "|".join(capability_cache_key()),
+            "arbiter": self.arbiter.get_metrics() if hasattr(self, "arbiter") else None,
             **self.lease.status(),
         }
 

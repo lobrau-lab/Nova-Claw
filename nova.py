@@ -423,6 +423,23 @@ def _execute_command(args: argparse.Namespace) -> None:
         elif act == "search":
             q = getattr(args, "obsidian_target", None) or ""
             print(json.dumps(search_obsidian_notes(q), indent=2, default=str))
+    elif args.command == "outbox":
+        from core.supervisor import get_active_supervisor
+        sup = get_active_supervisor()
+        if sup is None or not hasattr(sup, "arbiter"):
+            print(json.dumps({"error": "Supervisor Arbiter is not active."}, indent=2))
+            return
+        act = getattr(args, "outbox_action", "list")
+        if act == "list":
+            print(json.dumps(sup.arbiter.list_outbox_effects(limit=25), indent=2))
+        elif act == "metrics":
+            print(json.dumps(sup.arbiter.get_metrics(), indent=2))
+        elif act == "retry":
+            oid = int(args.outbox_id)
+            print(json.dumps({"id": oid, "status": sup.arbiter.requeue_outbox_effect(oid)}, indent=2))
+        elif act == "fail":
+            oid = int(args.outbox_id)
+            print(json.dumps({"id": oid, "status": sup.arbiter.fail_outbox_effect(oid, reason="cli_operator_failed")}, indent=2))
     elif args.command == "download-model":
         cmd_model(
             action="download",
@@ -492,6 +509,10 @@ def main():
     obs_p = subparsers.add_parser("obsidian", help="Obsidian 2nd-brain vault discovery, sync, and search")
     obs_p.add_argument("obsidian_action", nargs="?", choices=("vaults", "sync", "search"), default="vaults")
     obs_p.add_argument("obsidian_target", nargs="?", default=None, help="Vault path (sync) or query (search)")
+
+    outbox_p = subparsers.add_parser("outbox", help="Inspect and dispose Arbiter transactional outbox effects")
+    outbox_p.add_argument("outbox_action", nargs="?", choices=("list", "retry", "fail", "metrics"), default="list")
+    outbox_p.add_argument("outbox_id", nargs="?", type=int, default=None, help="Outbox row ID for retry/fail")
 
     dl_p = subparsers.add_parser("download-model", help="Download a model (gemma, qwen, deepseek, gpt-oss / get-oss) and auto-tune environment")
     dl_p.add_argument("target", type=str, help="Model family or Hugging Face repo ID")
