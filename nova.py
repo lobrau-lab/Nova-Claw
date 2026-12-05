@@ -431,7 +431,11 @@ def _execute_command(args: argparse.Namespace) -> None:
             return
         act = getattr(args, "outbox_action", "list")
         if act == "list":
-            print(json.dumps(sup.arbiter.list_outbox_effects(limit=25), indent=2))
+            print(json.dumps(sup.arbiter.list_outbox_effects(status=getattr(args, "status", None), limit=getattr(args, "limit", 25), offset=getattr(args, "offset", 0)), indent=2))
+        elif act == "inspect":
+            print(json.dumps(sup.arbiter.inspect_outbox_effect(int(args.outbox_id)), indent=2))
+        elif act == "schema":
+            print(json.dumps(sup.arbiter.get_schema_status(), indent=2))
         elif act == "metrics":
             print(json.dumps(sup.arbiter.get_metrics(), indent=2))
         elif act == "retry":
@@ -440,6 +444,9 @@ def _execute_command(args: argparse.Namespace) -> None:
         elif act == "fail":
             oid = int(args.outbox_id)
             print(json.dumps({"id": oid, "status": sup.arbiter.fail_outbox_effect(oid, reason="cli_operator_failed")}, indent=2))
+        elif act == "discard":
+            oid = int(args.outbox_id)
+            print(json.dumps({"id": oid, "status": sup.arbiter.discard_outbox_effect(oid, reason="cli_operator_canceled")}, indent=2))
     elif args.command == "download-model":
         cmd_model(
             action="download",
@@ -511,8 +518,11 @@ def main():
     obs_p.add_argument("obsidian_target", nargs="?", default=None, help="Vault path (sync) or query (search)")
 
     outbox_p = subparsers.add_parser("outbox", help="Inspect and dispose Arbiter transactional outbox effects")
-    outbox_p.add_argument("outbox_action", nargs="?", choices=("list", "retry", "fail", "metrics"), default="list")
-    outbox_p.add_argument("outbox_id", nargs="?", type=int, default=None, help="Outbox row ID for retry/fail")
+    outbox_p.add_argument("outbox_action", nargs="?", choices=("list", "inspect", "retry", "fail", "discard", "schema", "metrics"), default="list")
+    outbox_p.add_argument("outbox_id", nargs="?", type=int, default=None, help="Outbox row ID for inspect/retry/fail/discard")
+    outbox_p.add_argument("--status", type=str, default=None, help="Filter outbox list by status")
+    outbox_p.add_argument("--limit", type=int, default=25)
+    outbox_p.add_argument("--offset", type=int, default=0)
 
     dl_p = subparsers.add_parser("download-model", help="Download a model (gemma, qwen, deepseek, gpt-oss / get-oss) and auto-tune environment")
     dl_p.add_argument("target", type=str, help="Model family or Hugging Face repo ID")
@@ -551,7 +561,10 @@ def main():
     apply_onboard_defaults()
     register_launch_workspace(Path.cwd())
     # One supervisor per CLI process: Metal lease + SQLite writer + CAS memory.
-    supervisor = None if os.getenv("NOVA_DISABLE_SUPERVISOR", "0") == "1" else get_supervisor()
+    disable_sup = os.getenv("NOVA_DISABLE_SUPERVISOR", "0") == "1"
+    if disable_sup:
+        print("⚠️ [UNSAFE/DEV MODE] NOVA_DISABLE_SUPERVISOR=1 — Arbiter mutation gate is bypassed.")
+    supervisor = None if disable_sup else get_supervisor()
     try:
         _execute_command(args)
     finally:

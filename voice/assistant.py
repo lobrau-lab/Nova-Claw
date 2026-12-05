@@ -421,11 +421,18 @@ class NovaVoiceAssistant:
         fn: Any,
         *,
         idempotent: bool = False,
+        logical_key: str = "",
+        target_resource: str = "",
+        initiator: str = "nova",
     ) -> Any:
         from core.supervisor import get_active_supervisor
         sup = get_active_supervisor()
         if sup is None or not hasattr(sup, "arbiter"):
             return fn()
+        if logical_key:
+            existing = sup.arbiter.find_applied_effect(logical_key)
+            if existing and existing.get("result_json"):
+                return json.loads(existing["result_json"])
         import uuid
         from core.arbiter import CandidateDelta, EffectIntent
         base_epoch, cur_state = sup.arbiter.get_state()
@@ -434,7 +441,16 @@ class NovaVoiceAssistant:
             candidate_id=cand_id,
             base_epoch=base_epoch,
             new_state={**cur_state, "last_action": action_name, "last_candidate_id": cand_id},
-            intents=(EffectIntent(effect_type=effect_type, payload=payload, idempotent=idempotent),),
+            intents=(
+                EffectIntent(
+                    effect_type=effect_type,
+                    payload=payload,
+                    idempotent=idempotent,
+                    logical_key=logical_key,
+                    target_resource=target_resource,
+                    initiator=initiator,
+                ),
+            ),
         )
         promo = sup.arbiter.promote_candidate(
             cand,
@@ -449,10 +465,16 @@ class NovaVoiceAssistant:
             result = fn()
         except Exception as exc:
             if target_row is not None:
-                sup.arbiter.complete_outbox_effect(target_row["id"], worker_id, success=False, error=str(exc))
+                sup.arbiter.complete_outbox_effect(
+                    target_row["id"],
+                    worker_id,
+                    success=False,
+                    error=str(exc),
+                    error_class=type(exc).__name__,
+                )
             raise
         if target_row is not None:
-            sup.arbiter.complete_outbox_effect(target_row["id"], worker_id, success=True)
+            sup.arbiter.complete_outbox_effect(target_row["id"], worker_id, success=True, result=result)
         return result
 
     def _handle_web_search(self, query: str) -> str:
@@ -484,12 +506,15 @@ class NovaVoiceAssistant:
         return json.dumps(read_obsidian_note(vault_path, rel_path), indent=2, default=str)
 
     def _handle_save_research_report(self, **kwargs: Any) -> Any:
+        cat = kwargs.get("category", "")
+        title = kwargs.get("title", "")
         return self._run_with_arbiter_gate(
             "save_research_report",
             "research_write",
-            {"category": kwargs.get("category", ""), "title": kwargs.get("title", "")},
+            {"category": cat, "title": title},
             lambda: save_research_report(**kwargs),
-            idempotent=False,
+            idempotent=True,
+            target_resource=f"{cat}/{title}",
         )
 
     def _handle_obsidian_write(self, vault_path: str, rel_path: str, content: str, append: bool = False) -> str:
@@ -501,7 +526,8 @@ class NovaVoiceAssistant:
             "obsidian_write",
             {"vault_path": vault_path, "rel_path": rel_path, "append": append},
             lambda: write_obsidian_note(vault_path, rel_path, content, append=append),
-            idempotent=False,
+            idempotent=not append,
+            target_resource=f"{vault_path}/{rel_path}",
         )
         return json.dumps(res, indent=2)
 
@@ -512,16 +538,26 @@ class NovaVoiceAssistant:
         timeout: int = config.DEFAULT_COMMAND_TIMEOUT_SECONDS,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
-        denied = self._check_perm("shell_exec", path=workdir or Path.cwd())
+        target_dir = str(workdir or Path.cwd())
+        denied = self._check_perm("shell_exec", path=target_dir)
         if denied:
             return denied
-        res = self.governor.run(command, working_directory=workdir, timeout=timeout, cancel_event=cancel_event)
-        out = (res.stdout or "").strip()
-        err = (res.stderr or "").strip()
-        combined = f"{out}\n{err}".strip() if (out and err) else (out or err)
-        if not res.success():
-            return f"[Status: {res.status}, Exit: {res.exit_code}]\n{combined}"
-        return combined or "[Command completed with no output]"
+        def _exec() -> str:
+            res = self.governor.run(command, working_directory=workdir, timeout=timeout, cancel_event=cancel_event)
+            out = (res.stdout or "").strip()
+            err = (res.stderr or "").strip()
+            combined = f"{out}\n{err}".strip() if (out and err) else (out or err)
+            if not res.success():
+                return f"[Status: {res.status}, Exit: {res.exit_code}]\n{combined}"
+            return combined or "[Command completed with no output]"
+        return self._run_with_arbiter_gate(
+            "execute_command",
+            "shell_exec",
+            {"command": command[:200], "workdir": target_dir},
+            _exec,
+            idempotent=False,
+            target_resource=target_dir,
+        )
 
     def _handle_read_file(self, path: str, offset: int = 1, limit: int = 190) -> str:
         raw_p = Path(path).expanduser()
@@ -547,9 +583,18 @@ class NovaVoiceAssistant:
         if denied:
             return denied
         p = validate_workspace_path(raw_path, operation="write")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-        return f"Wrote {len(content)} bytes to {p}"
+        def _write() -> str:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            return f"Wrote {len(content)} bytes to {p}"
+        return self._run_with_arbiter_gate(
+            "write_file",
+            "file_write",
+            {"path": str(p), "bytes": len(content)},
+            _write,
+            idempotent=True,
+            target_resource=str(p),
+        )
 
     def _handle_edit_file(self, path: str, old_string: str, new_string: str) -> str:
         raw_p = Path(path).expanduser()
@@ -565,8 +610,17 @@ class NovaVoiceAssistant:
             return f"Error: old_string not found in {p}; re-read the file and retry with an exact anchored block."
         if matches > 1:
             return f"Error: old_string is not unique in {p} ({matches} matches); include more surrounding context."
-        p.write_text(text.replace(old_string, new_string, 1), encoding="utf-8")
-        return f"Updated {p}"
+        def _edit() -> str:
+            p.write_text(text.replace(old_string, new_string, 1), encoding="utf-8")
+            return f"Updated {p}"
+        return self._run_with_arbiter_gate(
+            "edit_file",
+            "file_edit",
+            {"path": str(p)},
+            _edit,
+            idempotent=False,
+            target_resource=str(p),
+        )
 
     def _handle_verify_file(self, path: str, expected_text: str = "") -> str:
         p = validate_workspace_path(Path(path).expanduser(), operation="verify")

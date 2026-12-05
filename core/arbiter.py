@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from core.supervisor import SqliteWriterActor
 
 
+SCHEMA_VERSION = 2
 COMMUTATIVE_REBASE_WHITELIST: frozenset[str] = frozenset()
 
 
@@ -36,6 +37,9 @@ class EffectIntent:
     effect_type: str
     payload: Dict[str, Any] = field(default_factory=dict)
     idempotent: bool = True
+    logical_key: str = ""
+    target_resource: str = ""
+    initiator: str = ""
 
 
 @dataclass(frozen=True)
@@ -169,10 +173,40 @@ class ArbiterStore:
                 """
             )
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS arbiter_schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at REAL NOT NULL,
+                    notes TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            outbox_cols = {row[1] for row in conn.execute("PRAGMA table_info(arbiter_outbox)")}
+            for col_name, col_ddl in (
+                ("logical_key", "TEXT NOT NULL DEFAULT ''"),
+                ("target_resource", "TEXT NOT NULL DEFAULT ''"),
+                ("initiator", "TEXT NOT NULL DEFAULT ''"),
+                ("error_class", "TEXT NOT NULL DEFAULT ''"),
+                ("result_json", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in outbox_cols:
+                    conn.execute(f"ALTER TABLE arbiter_outbox ADD COLUMN {col_name} {col_ddl}")
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_arbiter_outbox_status ON arbiter_outbox(status, leased_until)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_arbiter_outbox_logical ON arbiter_outbox(logical_key, status)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_arbiter_candidates_status ON arbiter_candidates(status, created_at)"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO arbiter_schema_migrations(version, applied_at, notes) VALUES (1, ?, 'initial')",
+                (now,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO arbiter_schema_migrations(version, applied_at, notes) VALUES (?, ?, 'logical_key,target,initiator,error_class,result_json')",
+                (SCHEMA_VERSION, now),
             )
 
         self.writer.submit_write(init)
@@ -367,8 +401,9 @@ class ArbiterStore:
                         idempotency_key, candidate_id, effect_index, promoted_epoch,
                         effect_type, payload_json, idempotent, status,
                         worker_id, leased_until, attempt_count, last_error,
+                        logical_key, target_resource, initiator, error_class, result_json,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, NULL, 0, '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, NULL, 0, '', ?, ?, ?, '', '', ?, ?)
                     """,
                     (
                         idem_key,
@@ -378,6 +413,9 @@ class ArbiterStore:
                         intent.effect_type,
                         json.dumps(intent.payload, sort_keys=True),
                         1 if intent.idempotent else 0,
+                        intent.logical_key,
+                        intent.target_resource,
+                        intent.initiator,
                         ts,
                         ts,
                     ),
@@ -512,18 +550,21 @@ class ArbiterStore:
         success: bool = True,
         error: str = "",
         now: Optional[float] = None,
+        result: Optional[Any] = None,
+        error_class: str = "",
     ) -> str:
         ts = float(now if now is not None else time.time())
         new_status = "DELIVERED" if success else "RETRY_REQUIRED"
+        res_json = json.dumps(result, sort_keys=True, default=str) if result is not None else ""
 
         def txn(conn: sqlite3.Connection) -> str:
             cur = conn.execute(
                 """
                 UPDATE arbiter_outbox
-                SET status = ?, last_error = ?, leased_until = NULL, updated_at = ?
+                SET status = ?, last_error = ?, error_class = ?, result_json = ?, leased_until = NULL, updated_at = ?
                 WHERE id = ? AND status = 'IN_FLIGHT' AND worker_id = ?
                 """,
-                (new_status, error, ts, int(outbox_id), worker_id),
+                (new_status, error, error_class, res_json, ts, int(outbox_id), worker_id),
             )
             if cur.rowcount != 1:
                 raise OutboxOwnershipError(
@@ -534,19 +575,79 @@ class ArbiterStore:
 
         return str(self.writer.submit_write(txn))
 
-    def list_outbox_effects(self, *, status: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+    def find_applied_effect(self, logical_key: str) -> Optional[Dict[str, Any]]:
+        """Return an already-DELIVERED outbox row matching `logical_key`, if any."""
+        if not logical_key:
+            return None
+
+        def q(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            row = conn.execute(
+                "SELECT * FROM arbiter_outbox WHERE logical_key = ? AND status = 'DELIVERED' ORDER BY id DESC LIMIT 1",
+                (logical_key,),
+            ).fetchone()
+            return dict(row) if row else None
+
+        return self.writer.read(q)
+
+    def get_schema_status(self) -> Dict[str, Any]:
+        def q(conn: sqlite3.Connection) -> Dict[str, Any]:
+            rows = conn.execute(
+                "SELECT version, applied_at, notes FROM arbiter_schema_migrations ORDER BY version ASC"
+            ).fetchall()
+            versions = [dict(r) for r in rows]
+            current = max((int(r["version"]) for r in versions), default=0)
+            return {"current_version": current, "target_version": SCHEMA_VERSION, "migrations": versions}
+
+        return self.writer.read(q)
+
+    def list_outbox_effects(
+        self, *, status: Optional[str] = None, limit: int = 20, offset: int = 0, now: Optional[float] = None
+    ) -> List[Dict[str, Any]]:
+        ts = float(now if now is not None else time.time())
+
         def q(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            lim = max(1, int(limit))
+            off = max(0, int(offset))
             if status:
                 rows = conn.execute(
-                    "SELECT * FROM arbiter_outbox WHERE status = ? ORDER BY id DESC LIMIT ?",
-                    (status, max(1, int(limit))),
+                    "SELECT * FROM arbiter_outbox WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (status, lim, off),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM arbiter_outbox ORDER BY id DESC LIMIT ?",
-                    (max(1, int(limit)),),
+                    "SELECT * FROM arbiter_outbox ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (lim, off),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["age_s"] = round(max(0.0, ts - float(d["created_at"])), 3)
+                d["lease_age_s"] = (
+                    round(max(0.0, ts - float(d["updated_at"])), 3)
+                    if d["status"] == "IN_FLIGHT"
+                    else 0.0
+                )
+                out.append(d)
+            return out
+
+        return self.writer.read(q)
+
+    def inspect_outbox_effect(self, outbox_id: int, *, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        ts = float(now if now is not None else time.time())
+
+        def q(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            row = conn.execute("SELECT * FROM arbiter_outbox WHERE id = ?", (int(outbox_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["age_s"] = round(max(0.0, ts - float(d["created_at"])), 3)
+            d["lease_age_s"] = round(max(0.0, ts - float(d["updated_at"])), 3) if d["status"] == "IN_FLIGHT" else 0.0
+            cand = conn.execute(
+                "SELECT candidate_id, branch_id, base_epoch, promoted_epoch, status, delta_json FROM arbiter_candidates WHERE candidate_id = ?",
+                (d["candidate_id"],),
+            ).fetchone()
+            d["candidate"] = dict(cand) if cand else None
+            return d
 
         return self.writer.read(q)
 
@@ -591,6 +692,28 @@ class ArbiterStore:
                 )
             self._assert_single_row_change(conn, cur, f"fail outbox row {outbox_id}")
             return "FAILED"
+
+        return str(self.writer.submit_write(txn))
+
+    def discard_outbox_effect(self, outbox_id: int, *, reason: str = "", now: Optional[float] = None) -> str:
+        """Explicitly cancel a PENDING or RETRY_REQUIRED outbox effect so it never runs."""
+        ts = float(now if now is not None else time.time())
+
+        def txn(conn: sqlite3.Connection) -> str:
+            cur = conn.execute(
+                """
+                UPDATE arbiter_outbox
+                SET status = 'CANCELED', last_error = ?, worker_id = NULL, leased_until = NULL, updated_at = ?
+                WHERE id = ? AND status IN ('PENDING', 'RETRY_REQUIRED')
+                """,
+                (reason, ts, int(outbox_id)),
+            )
+            if cur.rowcount != 1:
+                raise OutboxOwnershipError(
+                    f"outbox_id={outbox_id} cannot be canceled (must be PENDING or RETRY_REQUIRED)"
+                )
+            self._assert_single_row_change(conn, cur, f"discard outbox row {outbox_id}")
+            return "CANCELED"
 
         return str(self.writer.submit_write(txn))
 
@@ -659,6 +782,7 @@ class ArbiterStore:
                 outbox_counts[r["status"]] = int(r["cnt"])
 
             denom_yield = promoted + rolled_back
+            total_intents = sum(outbox_counts.values())
             return {
                 "current_epoch": epoch,
                 "promoted_epochs": promoted,
@@ -670,6 +794,16 @@ class ArbiterStore:
                 "consecutive_discards": consecutive_discards,
                 "per_branch_promotion_share": per_branch_share,
                 "outbox_counts": outbox_counts,
+                "candidate_progress": {"total": total, "promoted": promoted, "discarded": discarded, "rolled_back": rolled_back},
+                "intent_progress": {"total_intents": total_intents},
+                "claimed_progress": {"in_flight": outbox_counts.get("IN_FLIGHT", 0)},
+                "applied_progress": {"delivered": outbox_counts.get("DELIVERED", 0)},
+                "disposition_progress": {
+                    "delivered": outbox_counts.get("DELIVERED", 0),
+                    "retry_required": outbox_counts.get("RETRY_REQUIRED", 0),
+                    "failed": outbox_counts.get("FAILED", 0),
+                    "canceled": outbox_counts.get("CANCELED", 0),
+                },
             }
 
         return self.writer.read(q)
