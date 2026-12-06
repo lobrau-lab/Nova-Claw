@@ -148,6 +148,60 @@ class UpgradesTests(unittest.TestCase):
             self.assertTrue(Path(res["desktop_path"]).is_file())
             self.assertTrue(Path(res["obsidian"]["path"]).is_file())
 
+    def test_config_snapshot_manager_verify_profiles_lock_backup_and_redaction(self):
+        import os
+        from core.config_manager import ConfigLockedError, ConfigSnapshotManager
+        from skills.system_discovery import inspect_system_tool
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            tmp_path = Path(tmp)
+            snap_file = tmp_path / "config_snapshot.json"
+            onb_file = tmp_path / "onboard_config.json"
+            perm_file = tmp_path / "permissions.json"
+            mstate_file = tmp_path / "model_state.json"
+
+            with patch.dict(os.environ, {"OMLX_API_KEY": "super-secret-999", "NOVA_MODEL_ROUTING": "auto"}), \
+                 patch.object(config, "APP_DIR", tmp_path), \
+                 patch.object(config, "ONBOARD_CONFIG_PATH", onb_file), \
+                 patch.object(config, "PERMISSIONS_PATH", perm_file), \
+                 patch.object(config, "MODEL_STATE_PATH", mstate_file), \
+                 patch.object(config, "DEFAULT_MODEL", config.DEFAULT_MODEL), \
+                 patch.object(config, "EMBEDDED_MODEL", config.EMBEDDED_MODEL), \
+                 patch.object(config, "MODEL_BACKEND", config.MODEL_BACKEND), \
+                 patch.object(config, "MLX_MODEL_PATH", config.MLX_MODEL_PATH), \
+                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 16000.0, "total_ram_mb": 32768.0}), \
+                 patch("core.model_discovery.discover_inference_servers", return_value=[
+                     {"backend": "embedded", "available": True, "status": "available", "endpoint": "in-process", "models": []},
+                     {"backend": "omlx", "available": False, "status": "unavailable", "endpoint": config.OMLX_URL, "models": []},
+                     {"backend": "mlx", "available": False, "status": "missing_package", "endpoint": "in-process", "models": []},
+                     {"backend": "ollama", "available": False, "status": "unavailable", "endpoint": config.OLLAMA_URL, "models": []},
+                 ]):
+                mgr = ConfigSnapshotManager(snapshot_path=snap_file)
+                ver = mgr.verify()
+                self.assertTrue(ver["ok"])
+                self.assertEqual(ver["snapshot"]["env_overrides"]["OMLX_API_KEY"], "[REDACTED]")
+                self.assertEqual(ver["snapshot"]["env_overrides"]["NOVA_MODEL_ROUTING"], "auto")
+
+                applied = mgr.apply_profile("accurate")
+                self.assertEqual(applied["applied_profile"], "accurate")
+                self.assertTrue(applied["snapshot"]["profile_settings"]["enable_thinking"])
+
+                mgr.lock()
+                with self.assertRaises(ConfigLockedError):
+                    mgr.apply_profile("fast")
+                mgr.unlock()
+
+                reset_res = mgr.reset(prefer_google=True)
+                self.assertTrue(Path(reset_res["backup_path"]).is_file())
+                self.assertTrue(reset_res["verified"]["ok"])
+
+            idx = IndexStore(db_path=tmp_path / "tools_idx.db")
+            discover_system_tools(candidates=("python3",), include_help=True, index_store=idx)
+            inspected = inspect_system_tool("python3", index_store=idx)
+            self.assertIsNotNone(inspected)
+            self.assertEqual(inspected["parameters"]["category"], "runtime")
+            self.assertIn("python", inspected["parameters"]["version"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

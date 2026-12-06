@@ -452,20 +452,37 @@ def _execute_command(args: argparse.Namespace) -> None:
             oid = int(args.outbox_id)
             print(json.dumps({"id": oid, "status": sup.arbiter.discard_outbox_effect(oid, reason="cli_operator_canceled")}, indent=2))
     elif args.command == "config":
+        from core.config_manager import ConfigSnapshotManager
+        mgr = ConfigSnapshotManager()
         act = getattr(args, "config_action", "show")
-        if act == "show":
-            print(json.dumps(show_all_config(), indent=2, default=str))
+        if act == "status":
+            print(json.dumps(mgr.status(), indent=2, default=str))
+        elif act == "show":
+            print(json.dumps(mgr.show(), indent=2, default=str))
+        elif act == "verify":
+            res = mgr.verify()
+            print(json.dumps(res, indent=2, default=str))
+            if not res.get("ok"):
+                raise SystemExit(1)
         elif act == "reset":
-            print(json.dumps(reset_all_config(prefer_google=getattr(args, "google", False)), indent=2, default=str))
+            print(json.dumps(mgr.reset(prefer_google=getattr(args, "google", False)), indent=2, default=str))
+        elif act == "apply":
+            print(json.dumps(mgr.apply_profile(getattr(args, "config_target", None) or "fast"), indent=2, default=str))
+        elif act == "lock":
+            print(json.dumps(mgr.lock(), indent=2, default=str))
+        elif act == "unlock":
+            print(json.dumps(mgr.unlock(), indent=2, default=str))
         elif act == "save-last":
             print(json.dumps(save_last_run_defaults(), indent=2, default=str))
     elif args.command == "tools":
-        from skills.system_discovery import discover_system_tools, search_system_tools
-        act = getattr(args, "tools_action", "scan")
-        if act == "scan":
+        from skills.system_discovery import discover_system_tools, inspect_system_tool, search_system_tools
+        act = getattr(args, "tools_action", "refresh")
+        if act in ("refresh", "scan"):
             print(json.dumps(discover_system_tools(), indent=2))
         elif act == "search":
             print(json.dumps(search_system_tools(getattr(args, "tools_query", None) or ""), indent=2, default=str))
+        elif act == "inspect":
+            print(json.dumps(inspect_system_tool(getattr(args, "tools_query", None) or ""), indent=2, default=str))
     elif args.command == "mcp":
         from core.mcp_client import MCPRegistry, call_mcp_tool, list_mcp_tools
         reg = MCPRegistry()
@@ -583,12 +600,13 @@ def main():
     outbox_p.add_argument("--limit", type=int, default=25)
     outbox_p.add_argument("--offset", type=int, default=0)
 
-    cfg_p = subparsers.add_parser("config", help="Show, reset, or save-last defaults (`claw-config`)")
-    cfg_p.add_argument("config_action", nargs="?", choices=("show", "reset", "save-last"), default="show")
+    cfg_p = subparsers.add_parser("config", help="Unified versioned config control (`claw-config`)")
+    cfg_p.add_argument("config_action", nargs="?", choices=("status", "show", "verify", "reset", "apply", "lock", "unlock", "save-last"), default="show")
+    cfg_p.add_argument("config_target", nargs="?", default=None, help="Profile name for `apply` (fast, accurate, safe_mutation)")
     cfg_p.add_argument("--google", action="store_true", help="Prefer Google/Gemma on reset")
 
-    tools_p = subparsers.add_parser("tools", help="Discover and search installed system CLIs and macOS apps")
-    tools_p.add_argument("tools_action", nargs="?", choices=("scan", "search"), default="scan")
+    tools_p = subparsers.add_parser("tools", help="Refresh, search, and inspect installed system CLIs and macOS apps")
+    tools_p.add_argument("tools_action", nargs="?", choices=("refresh", "scan", "search", "inspect"), default="refresh")
     tools_p.add_argument("tools_query", nargs="?", default=None)
 
     mcp_p = subparsers.add_parser("mcp", help="Manage and invoke generic MCP servers")
