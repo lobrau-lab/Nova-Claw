@@ -39,6 +39,28 @@ GOOGLE_OFFICIAL_SOURCES: Dict[str, Dict[str, str]] = {
 }
 
 
+def list_omlx_models() -> List[Dict[str, str]]:
+    """Query the configured OpenAI-compatible/universal server (/v1/models) and return model entries."""
+    api_key = ModelResidencyManager._resolve_omlx_api_key()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        req = urllib.request.Request(f"{config.OMLX_URL}/v1/models", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8")) or {}
+    except Exception:
+        return []
+    entries: List[Dict[str, str]] = []
+    for item in payload.get("data", []):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid.lower() == "nova-claw":
+            continue
+        entries.append({"id": mid, "owned_by": str(item.get("owned_by") or "server")})
+    entries.sort(key=lambda e: (0 if e["id"] == "evr-local" else 1, e["id"].lower()))
+    return entries
+
+
 def discover_inference_servers() -> List[Dict[str, Any]]:
     """Probe all local inference backends (embedded, omlx, mlx, ollama) and list selectable models."""
     servers: List[Dict[str, Any]] = []

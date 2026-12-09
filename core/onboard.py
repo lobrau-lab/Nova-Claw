@@ -50,13 +50,18 @@ def apply_onboard_defaults(
     permissions_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Apply saved onboarding defaults & workspace permissions at CLI startup."""
+    import os
+
     data = load_onboard_config(onboard_path)
-    if data.get("backend"):
-        config.MODEL_BACKEND = str(data["backend"]).lower()
-    if data.get("model"):
-        config.DEFAULT_MODEL = str(data["model"])
-        config.EMBEDDED_MODEL = str(data["model"])
-        config.MLX_MODEL_PATH = str(data["model"])
+    if os.getenv("NOVA_IGNORE_MODEL_STATE") != "1":
+        if data.get("backend") and not os.getenv("NOVA_MODEL_BACKEND"):
+            config.MODEL_BACKEND = str(data["backend"]).lower()
+        if data.get("model") and not os.getenv("NOVA_MODEL") and not (
+            config.MODEL_BACKEND == "omlx" and os.getenv("NOVA_OMLX_MODEL")
+        ):
+            config.DEFAULT_MODEL = str(data["model"])
+            config.EMBEDDED_MODEL = str(data["model"])
+            config.MLX_MODEL_PATH = str(data["model"])
     if isinstance(data.get("obsidian_vaults"), list):
         resolved_vaults = [Path(v).expanduser().resolve() for v in data["obsidian_vaults"] if str(v).strip()]
         config.OBSIDIAN_VAULTS = resolved_vaults

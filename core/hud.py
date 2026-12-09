@@ -332,12 +332,22 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
         )
     if stripped == "/model" or stripped.startswith("/model "):
         arg = stripped.partition(" ")[2].strip()
+        from core.model_discovery import list_omlx_models
+        server_models = list_omlx_models()
         if not arg or arg == "list":
             active = getattr(agent.residency, "model_name", config.DEFAULT_MODEL)
-            lines = [
-                f"{'★' if info['repo_id'] == active else ' '} {key}: {info['repo_id']}"
-                for key, info in config.MODEL_CATALOG.items()
-            ]
+            lines: List[str] = []
+            if server_models:
+                lines.append(f"Universal Server ({config.OMLX_URL}):")
+                for idx, entry in enumerate(server_models, 1):
+                    mid = entry["id"]
+                    mark = "★" if mid == active else " "
+                    tag = " (default)" if mid == "evr-local" else f" [{entry['owned_by']}]"
+                    lines.append(f"  {mark} [{idx}] {mid}{tag}")
+            lines.append("Catalog:")
+            for key, info in config.MODEL_CATALOG.items():
+                mark = "★" if info["repo_id"] == active else " "
+                lines.append(f"  {mark} {key}: {info['repo_id']}")
             return False, "\n".join(lines)
         if arg == "servers":
             from core.model_discovery import discover_inference_servers
@@ -365,7 +375,16 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
                 agent.residency.switch_model(tuned["model_name"], new_backend)
             return False, f"Switched inference backend -> {new_backend} ({tuned['model_name']})"
         from core.model_manager import select_and_tune_model
-        tuned = select_and_tune_model(arg)
+        chosen_target = arg
+        chosen_backend = None
+        if arg.isdigit() and server_models:
+            idx = int(arg) - 1
+            if 0 <= idx < len(server_models):
+                chosen_target = server_models[idx]["id"]
+                chosen_backend = "omlx"
+        elif any(e["id"] == arg for e in server_models):
+            chosen_backend = "omlx"
+        tuned = select_and_tune_model(chosen_target, backend=chosen_backend)
         if hasattr(agent.residency, "switch_model"):
             agent.residency.switch_model(tuned["model_name"], tuned.get("backend"))
         else:

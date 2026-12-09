@@ -838,7 +838,11 @@ class NovaVoiceAssistant:
             max(1, int(max_steps)),
         )
 
-        if not resume_task_id and config.MODEL_ROUTING_MODE == "auto":
+        if (
+            not resume_task_id
+            and config.MODEL_ROUTING_MODE == "auto"
+            and getattr(self.residency, "backend", config.MODEL_BACKEND) != "omlx"
+        ):
             route = route_model(user_text, get_system_metrics())
             from core.model_manager import check_model_requirements, resolve_model_choice, select_and_tune_model
             current_model = getattr(self.residency, "model_name", "")

@@ -47,7 +47,12 @@ def resolve_model_choice(choice: str) -> Dict[str, Any]:
         ):
             return dict(entry)
     family = detect_model_family(clean)
-    base = dict(config.MODEL_CATALOG.get(family, config.MODEL_CATALOG["qwen"]))
+    if family in config.MODEL_CATALOG:
+        base = dict(config.MODEL_CATALOG[family])
+    else:
+        base = dict(config.MODEL_CATALOG["qwen"])
+        base["backend"] = config.MODEL_BACKEND
+        base["required_memory_mb"] = 0
     base["repo_id"] = clean
     base["family"] = family
     return base

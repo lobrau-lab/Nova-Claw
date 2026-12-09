@@ -204,6 +204,19 @@ class OmlxBackendTests(unittest.TestCase):
         self.assertEqual(res["message"]["content"], "ok from chat model")
         self.assertEqual(manager.model_name, "mlx-community/Qwen3.5-35B-A3B-4bit")
 
+    def test_probe_omlx_skips_nova_claw_self_provider_on_evrd(self):
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+
+        evrd_models = FakeResponse()
+        evrd_models.read = lambda: json.dumps({
+            "data": [{"id": "nova-claw"}, {"id": "evr-local"}]
+        }).encode()
+        with patch("core.residency.urllib.request.urlopen", return_value=evrd_models):
+            st = manager._probe_omlx_status()
+        self.assertEqual(st["status"], "available")
+        self.assertEqual(st["model"], "evr-local")
+
 
 if __name__ == "__main__":
     unittest.main()

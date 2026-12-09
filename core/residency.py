@@ -395,7 +395,10 @@ class ModelResidencyManager:
                     "detail": "oMLX returned no loaded models at /v1/models",
                 }
             non_chat_tokens = ("embed", "bge-", "e5-", "minilm", "rerank", "whisper", "kokoro", "tts", "flux", "sdxl", "diffusion")
-            chat_models = [m for m in models if not any(tok in m.lower() for tok in non_chat_tokens)]
+            chat_models = [
+                m for m in models
+                if m.lower() != "nova-claw" and not any(tok in m.lower() for tok in non_chat_tokens)
+            ]
             if not chat_models:
                 return {
                     "status": "protocol_error",

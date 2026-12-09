@@ -35,6 +35,7 @@ from core.model_discovery import (
     apply_fastest_accurate_tuning,
     discover_inference_servers,
     download_official_google_model,
+    list_omlx_models,
     recommend_best_model,
 )
 from core.onboard import apply_onboard_defaults, load_onboard_config, reset_all_config, run_onboard, save_last_run_defaults, show_all_config
@@ -54,6 +55,9 @@ NOVA_CLI_API = "1"
 
 def _build_assistant_from_args(args: argparse.Namespace) -> NovaVoiceAssistant:
     extra_flags = config.parse_additional_flags(getattr(args, "additional_flags", None))
+    if getattr(args, "backend", None):
+        config.MODEL_BACKEND = args.backend.lower()
+        os.environ["NOVA_MODEL_BACKEND"] = config.MODEL_BACKEND
     if getattr(args, "model", None):
         select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
     return NovaVoiceAssistant(
@@ -161,6 +165,15 @@ def cmd_discard_task(task_id: str):
 def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optional[str] = None, extra_flags: Optional[List[str]] = None, revision: Optional[str] = None, prefer_google: bool = False):
     act = (action or "list").lower()
     if act in ("list", "servers"):
+        server_models = list_omlx_models()
+        if server_models:
+            print(f"\033[1;36m=== UNIVERSAL SERVER MODELS ({config.OMLX_URL}) ===\033[0m")
+            for idx, entry in enumerate(server_models, 1):
+                mid = entry["id"]
+                mark = "★" if mid == config.DEFAULT_MODEL else " "
+                tag = " (default)" if mid == "evr-local" else f" [{entry['owned_by']}]"
+                print(f"  {mark} [{idx}] {mid}{tag}")
+            print()
         print("\033[1;36m=== INFERENCE SERVERS ON DEVICE ===\033[0m")
         for srv in discover_inference_servers():
             active_mark = "★" if srv["backend"] == config.MODEL_BACKEND else " "
@@ -248,7 +261,17 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
             if not arg or arg == "list":
                 cmd_model("list")
             else:
-                tuned = select_and_tune_model(arg)
+                server_models = list_omlx_models()
+                target = arg
+                backend = None
+                if arg.isdigit() and server_models:
+                    idx = int(arg) - 1
+                    if 0 <= idx < len(server_models):
+                        target = server_models[idx]["id"]
+                        backend = "omlx"
+                elif any(e["id"] == arg for e in server_models):
+                    backend = "omlx"
+                tuned = select_and_tune_model(target, backend=backend)
                 assistant.residency.model_name = tuned["model_name"]
                 assistant.residency.backend = tuned["backend"]
                 print(f"Switched & auto-tuned model: {tuned['model_name']} ({tuned['family']})")
@@ -387,6 +410,9 @@ def _add_shared_runtime_flags(parser: argparse.ArgumentParser) -> None:
 
 def _execute_command(args: argparse.Namespace) -> None:
     if args.command == "status" or not args.command:
+        if getattr(args, "backend", None):
+            config.MODEL_BACKEND = args.backend.lower()
+            os.environ["NOVA_MODEL_BACKEND"] = config.MODEL_BACKEND
         if getattr(args, "model", None):
             select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
         cmd_status()
@@ -396,7 +422,7 @@ def _execute_command(args: argparse.Namespace) -> None:
     elif args.command == "repl":
         cmd_repl(voice=args.voice, args=args)
     elif args.command == "ask":
-        cmd_ask(args.query, voice=not args.no_voice, args=args)
+        cmd_ask(args.query, voice=bool(args.voice and not args.no_voice), args=args)
     elif args.command == "model":
         cmd_model(
             action=args.action,
@@ -540,7 +566,7 @@ def _execute_command(args: argparse.Namespace) -> None:
         from core.a2a_server import serve_a2a
         serve_a2a(port=args.port)
     elif args.command == "continue":
-        cmd_continue(args.task_id, voice=not args.no_voice)
+        cmd_continue(args.task_id, voice=bool(args.voice and not args.no_voice))
     elif args.command == "discard-task":
         cmd_discard_task(args.task_id)
     elif args.command == "live":
@@ -644,18 +670,24 @@ def main():
 
     ask_p = subparsers.add_parser("ask", help="Send a command or prompt")
     ask_p.add_argument("query", type=str, help="Text instruction for Nova")
-    ask_p.add_argument("--no-voice", action="store_true", help="Disable voice speech output")
+    ask_p.add_argument("--voice", action="store_true", help="Enable spoken voice output")
+    ask_p.add_argument("--no-voice", action="store_true", help=argparse.SUPPRESS)
     _add_shared_runtime_flags(ask_p)
 
     continue_p = subparsers.add_parser("continue", help="Resume a paused or interrupted agent task")
     continue_p.add_argument("task_id", type=str, help="Task ID printed when Nova paused")
-    continue_p.add_argument("--no-voice", action="store_true", help="Disable voice speech output")
+    continue_p.add_argument("--voice", action="store_true", help="Enable spoken voice output")
+    continue_p.add_argument("--no-voice", action="store_true", help=argparse.SUPPRESS)
 
     discard_p = subparsers.add_parser("discard-task", help="Delete a paused/completed task and its checkpoint")
     discard_p.add_argument("task_id", type=str, help="Agent task ID")
 
     args = parser.parse_args()
     apply_onboard_defaults()
+    if os.getenv("NOVA_MODEL_BACKEND"):
+        config.MODEL_BACKEND = os.environ["NOVA_MODEL_BACKEND"].lower()
+    if os.getenv("NOVA_MODEL"):
+        config.DEFAULT_MODEL = os.environ["NOVA_MODEL"]
     register_launch_workspace(Path.cwd())
     # One supervisor per CLI process: Metal lease + SQLite writer + CAS memory.
     disable_sup = os.getenv("NOVA_DISABLE_SUPERVISOR", "0") == "1"

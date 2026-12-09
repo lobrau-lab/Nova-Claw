@@ -114,6 +114,20 @@ _PROFILES: Dict[str, HarnessProfile] = {
         tool_call_format="json",
         recommended_backend="mlx",
     ),
+    "evr": HarnessProfile(
+        family="evr",
+        edit_format="str_replace",
+        prompt_suffix="Verify observable outcomes before claiming completion and store notes in ~/Desktop/DeepClaw_Notes.",
+        edit_guidance="Read the file first and replace one exact, unique block.",
+        temperature=0.30,
+        top_p=0.95,
+        max_tokens=1536,
+        max_context_tokens=16384,
+        kv_cache_slots=8,
+        enable_thinking=False,
+        tool_call_format="json",
+        recommended_backend="evr",
+    ),
     "default": HarnessProfile(
         family="default",
         edit_format="str_replace",
@@ -161,6 +175,9 @@ def detect_model_family(model_name: str) -> str:
         return "qwen"
     if "llama" in combined:
         return "llama"
+    tokens = set(combined.replace("-", " ").replace("_", " ").split())
+    if "evr" in tokens:
+        return "evr"
     return "default"
 
 
