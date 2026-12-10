@@ -6,6 +6,7 @@ persist, and compact both memory pools so the agent never has to manage memory m
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -32,14 +33,19 @@ CONTINUITY_TRIGGER_KEYWORDS = (
     "recap",
 )
 
+_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "what",
+    "were", "been", "about", "into", "your", "you", "are", "was", "not",
+})
+
 
 class MemoryManager:
     """
     Maintains two coordinated memory pools via deterministic if-conditions:
     1. Short-Term Pool (`short_term_pool`): bounded active session turns persisted in
        `~/.deepclaw/short_term_memory.json` and in-memory history.
-    2. Long-Term Pool (`long_term_pool`): durable episodic records in SQLite (`nova_memory.db`)
-       and compacted Markdown (`~/.deepclaw/memory.md`).
+    2. Long-Term Pool (`long_term_pool`): durable episodic records in SQLite (`nova_memory.db`),
+       structured chunks in `lt-memory.md`, and compacted Markdown (`~/.deepclaw/memory.md`).
     """
 
     def __init__(
@@ -47,11 +53,14 @@ class MemoryManager:
         store: Optional[MemoryStore] = None,
         path: Optional[Path] = None,
         short_term_path: Optional[Path] = None,
+        lt_path: Optional[Path] = None,
     ):
         self.store = store or MemoryStore()
         self.path = path or config.MEMORY_MARKDOWN_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.short_term_path = short_term_path or (self.path.parent / "short_term_memory.json")
+        self.lt_path = lt_path or getattr(config, "LT_MEMORY_MARKDOWN_PATH", self.path.parent / "lt-memory.md")
+        self.lt_path.parent.mkdir(parents=True, exist_ok=True)
         self.short_term_max_messages = 12
 
     # ------------------------------------------------------------------
@@ -75,6 +84,64 @@ class MemoryManager:
             self.short_term_path.write_text(json.dumps(bounded, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # Structured Long-Term Memory (lt-memory.md)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_keywords(text: str, limit: int = 8) -> List[str]:
+        tokens = re.findall(r"[a-zA-Z0-9_.-]{3,}", (text or "").lower())
+        seen: List[str] = []
+        for tok in tokens:
+            if tok not in _STOPWORDS and tok not in seen:
+                seen.append(tok)
+                if len(seen) >= limit:
+                    break
+        return seen
+
+    def append_lt_memory_chunk(self, messages: List[Dict[str, Any]], source: str = "context_rollover") -> str:
+        joined = " ".join(str(m.get("content", "")).strip() for m in messages if str(m.get("content", "")).strip())
+        if not joined:
+            return ""
+        keywords = ", ".join(self._extract_keywords(joined)) or "general"
+        summary = " | ".join(
+            f"{str(m.get('role', 'user')).title()}: {' '.join(str(m.get('content', '')).split())[:140]}"
+            for m in messages
+            if str(m.get("content", "")).strip()
+        )[:500]
+        last_msg = next((m for m in reversed(messages) if str(m.get("content", "")).strip()), {})
+        bridge = f"{str(last_msg.get('role', 'user')).title()}: {' '.join(str(last_msg.get('content', '')).split())[:120]}"
+        digest = hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:12]
+        block = (
+            f"\n### Chunk {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"- **Keywords:** {keywords}\n"
+            f"- **Source:** {source}\n"
+            f"- **Summary:** {summary}\n"
+            f"- **Bridge:** {bridge}\n"
+            f"- **Hash:** {digest}\n"
+        )
+        with self.lt_path.open("a", encoding="utf-8") as handle:
+            handle.write(block)
+        return digest
+
+    def search_lt_memory(self, query: str, limit: int = 3) -> List[str]:
+        if not self.lt_path.is_file():
+            return []
+        raw = self.lt_path.read_text(encoding="utf-8", errors="replace")
+        chunks = [c.strip() for c in re.split(r"(?=^### Chunk )", raw, flags=re.M) if c.strip().startswith("### Chunk ")]
+        if not chunks:
+            return []
+        q_tokens = set(self._extract_keywords(query, limit=12))
+        if not q_tokens:
+            return chunks[-limit:]
+        scored = []
+        for idx, chunk in enumerate(chunks):
+            c_low = chunk.lower()
+            hits = sum(1 for tok in q_tokens if tok in c_low)
+            if hits > 0:
+                scored.append((hits, idx, chunk))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:limit]]
 
     # ------------------------------------------------------------------
     # Built-in Deterministic If-Statement Context Refresh
@@ -124,19 +191,24 @@ class MemoryManager:
                 long_term_hits = [dict(r) for r in rows]
 
         long_term_lines = [f"- [{m.get('category', 'general')}] {m.get('content', '')}" for m in long_term_hits]
-        markdown_tail = self.recall_tail(max_chars=2400) if self.should_refresh_pools(user_text, active_history) else self.recall_tail(max_chars=1200)
+        refresh = self.should_refresh_pools(user_text, active_history)
+        markdown_tail = self.recall_tail(max_chars=2400) if refresh else self.recall_tail(max_chars=1200)
+        lt_chunks = self.search_lt_memory(user_text, limit=3) if refresh else []
 
         sections = []
         if short_term_lines:
             sections.append("[Short-Term Memory Pool (Recent Session Activity)]\n" + "\n".join(short_term_lines))
         if long_term_lines:
             sections.append("[Long-Term Memory Pool (Episodic DB)]\n" + "\n".join(long_term_lines))
+        if lt_chunks:
+            sections.append("[Long-Term Memory (lt-memory.md)]\n" + "\n\n".join(lt_chunks))
         if markdown_tail:
             sections.append("[Long-Term Memory Pool (Compacted Markdown)]\n" + markdown_tail)
 
         return {
             "short_term_count": len(short_term_lines),
             "long_term_count": len(long_term_lines),
+            "lt_chunk_count": len(lt_chunks),
             "refreshed": bool(sections),
             "formatted_context": "\n\n".join(sections),
         }
@@ -162,8 +234,9 @@ class MemoryManager:
         moved = history[:cut]
         remaining = history[cut:]
         self._append_markdown("Context rollover", moved)
+        self.append_lt_memory_chunk(moved, source="context_rollover")
         self.store.add_memory(
-            f"Context rollover moved {cut} messages to {self.path} at {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Context rollover moved {cut} messages to {self.path} and {self.lt_path} at {time.strftime('%Y-%m-%d %H:%M:%S')}",
             category="context_rollover",
             importance=7.0,
         )

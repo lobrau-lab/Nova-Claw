@@ -75,5 +75,36 @@ class MemoryManagerTests(unittest.TestCase):
             self.assertIn("Long-Term Memory Pool", ctx["formatted_context"])
 
 
+    def test_80_percent_rollover_writes_lt_memory_and_retrieves_on_new_thread(self):
+        import config
+        with tempfile.TemporaryDirectory() as tmp:
+            lt_path = Path(tmp) / "lt-memory.md"
+            manager = MemoryManager(
+                MemoryStore(Path(tmp) / "memory.db"),
+                Path(tmp) / "memory.md",
+                short_term_path=Path(tmp) / "short_term.json",
+                lt_path=lt_path,
+            )
+            history = [
+                {"role": "user", "content": "We deployed the Prima Router for evr-local."},
+                {"role": "assistant", "content": "Prima Router is active with hot-swap failover."},
+                {"role": "user", "content": "Next step is context management."},
+                {"role": "assistant", "content": "Wiring 80% rollover to lt-memory.md."},
+            ]
+            threshold_tokens = int(config.MAX_CONTEXT_TOKENS * 0.80) + 1
+            remaining = manager.rollover_if_needed(history, prompt_tokens=threshold_tokens)
+            self.assertLess(len(remaining), len(history))
+            lt_text = lt_path.read_text(encoding="utf-8")
+            self.assertIn("- **Keywords:**", lt_text)
+            self.assertIn("- **Summary:**", lt_text)
+            self.assertIn("- **Bridge:**", lt_text)
+            self.assertIn("- **Hash:**", lt_text)
+
+            ctx = manager.build_dual_pool_context("Remember what we did with Prima Router?", [])
+            self.assertGreaterEqual(ctx["lt_chunk_count"], 1)
+            self.assertIn("[Long-Term Memory (lt-memory.md)]", ctx["formatted_context"])
+            self.assertIn("Prima Router", ctx["formatted_context"])
+
+
 if __name__ == "__main__":
     unittest.main()

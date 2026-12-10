@@ -43,7 +43,7 @@ from skills.obsidian_brain import (
     write_obsidian_note,
 )
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
-from core.model_router import route_model
+from core.model_router import hot_swap_select, prima_route, route_model
 from core.permissions import PermissionStore
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
@@ -843,14 +843,19 @@ class NovaVoiceAssistant:
             and config.MODEL_ROUTING_MODE == "auto"
             and getattr(self.residency, "backend", config.MODEL_BACKEND) != "omlx"
         ):
-            route = route_model(user_text, get_system_metrics())
+            metrics = get_system_metrics()
+            decision = prima_route(user_text, history=self.history)
+            swap = hot_swap_select(decision, metrics=metrics)
+            self.last_route = swap
+            route = route_model(user_text, metrics)
+            candidate_key = swap["model"] if decision["target"] == "CONVERSATION" else route["model"]
             from core.model_manager import check_model_requirements, resolve_model_choice, select_and_tune_model
             current_model = getattr(self.residency, "model_name", "")
             current_backend = getattr(self.residency, "backend", config.MODEL_BACKEND)
-            target_repo = resolve_model_choice(route["model"])["repo_id"]
+            target_repo = resolve_model_choice(candidate_key)["repo_id"]
             chosen_key: Optional[str] = None
-            if target_repo != current_model and check_model_requirements(route["model"])["ok"]:
-                chosen_key = route["model"]
+            if target_repo != current_model and check_model_requirements(candidate_key)["ok"]:
+                chosen_key = candidate_key
             elif current_model and not check_model_requirements(current_model, backend=current_backend)["ok"]:
                 # Current model cannot run (e.g., RAM too tight); fall back to smallest runnable catalog model.
                 candidates = sorted(

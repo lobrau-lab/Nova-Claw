@@ -5,16 +5,21 @@ Monitors workspaces, digests documents, and synthesizes cross-file knowledge
 under strict asymptotic memory backpressure.
 """
 
-import os
-import time
+import argparse
 import hashlib
+import os
+import sys
+import time
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
-from memory.db import MemoryStore
-from core.throttling import UnifiedMemoryGovernor
 from core.residency import ModelResidencyManager
+from core.throttling import UnifiedMemoryGovernor
 from core.workspace import WorkspaceViolationError, validate_workspace_path
+from memory.db import MemoryStore
+
 
 def hash_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -23,11 +28,15 @@ def hash_file(path: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+
 class ContinuousCompactor:
-    def __init__(self):
+    def __init__(self, instruction: Optional[str] = None):
         self.store = MemoryStore()
         self.governor = UnifiedMemoryGovernor()
         self.residency = ModelResidencyManager()
+        self.instruction = (
+            instruction if instruction is not None else os.getenv("NOVA_COMPACTOR_INSTRUCTION", "")
+        ).strip()
         self.running = False
 
     def compact_single_file(self, path: Path) -> Optional[str]:
@@ -53,7 +62,12 @@ class ContinuousCompactor:
         except Exception:
             return None
 
-        prompt = f"Analyze file '{path.name}' and provide a dense 3-point technical summary of its purpose, logic, and exports:\n\n{content}"
+        inst = getattr(self, "instruction", "")
+        if inst:
+            prompt = f"{inst}\n\nFile '{path.name}':\n\n{content}"
+        else:
+            prompt = f"Analyze file '{path.name}' and provide a dense 3-point technical summary of its purpose, logic, and exports:\n\n{content}"
+
         summary = ""
         try:
             resp = self.residency.chat([{"role": "user", "content": prompt}])
@@ -112,16 +126,49 @@ class ContinuousCompactor:
             return None
 
         items = "\n".join([f"- {Path(r['file_path']).name}: {r['summary']}" for r in rows])
-        prompt = f"Synthesize these system files into an architectural insight:\n{items}"
+        inst = getattr(self, "instruction", "")
+        if inst:
+            prompt = f"{inst}\n\nSynthesize a cohesive style guide and actionable writing instructions from these summaries:\n{items}"
+            topic = "Creative Style Synthesis"
+        else:
+            prompt = f"Synthesize these system files into an architectural insight:\n{items}"
+            topic = "System Architecture"
         try:
-            resp = self.residency.chat([{"role": "user", "content": prompt}])
+            try:
+                resp = self.residency.chat([{"role": "user", "content": prompt}], max_tokens=2048)
+            except TypeError:
+                resp = self.residency.chat([{"role": "user", "content": prompt}])
             synthesis = resp.get("message", {}).get("content", "").strip()
             sources = ", ".join([Path(r["file_path"]).name for r in rows])
             with self.store.get_connection() as conn:
                 conn.execute(
                     "INSERT INTO thematic_synthesis (topic, synthesis, sources, timestamp) VALUES (?, ?, ?, ?)",
-                    ("System Architecture", synthesis, sources, time.time())
+                    (topic, synthesis, sources, time.time())
                 )
             return synthesis
         except Exception:
             return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Nova-Claw Continuous Compactor Loop")
+    parser.add_argument("--interval", type=int, default=60, help="Seconds between sweep rounds")
+    parser.add_argument("--once", action="store_true", help="Run one sweep + synthesis round and exit")
+    parser.add_argument("--instruction", type=str, default=None, help="Custom summarization/synthesis instruction")
+    args = parser.parse_args()
+
+    compactor = ContinuousCompactor(instruction=args.instruction)
+    print(f"ContinuousCompactor started (backend={compactor.residency.backend}, model={compactor.residency.model_name}, roots={len(config.COMPACTOR_ROOTS)})", flush=True)
+    while True:
+        count = compactor.run_sweep()
+        synthesis = compactor.synthesize_round()
+        print(f"[compactor] compacted={count} synthesis={'yes' if synthesis else 'none'}", flush=True)
+        if synthesis:
+            print(synthesis, flush=True)
+        if args.once:
+            break
+        time.sleep(max(1, args.interval))
+
+
+if __name__ == "__main__":
+    main()

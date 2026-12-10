@@ -68,6 +68,7 @@ PLUGINS_DIR = APP_DIR / "plugins"
 MODELS_DIR = Path(os.getenv("NOVA_MODELS_DIR", str(DESKTOP_DIR / "DeepClaw_Models"))).expanduser()
 LOGS_DIR = APP_DIR / "logs"
 MEMORY_MARKDOWN_PATH = APP_DIR / "memory.md"
+LT_MEMORY_MARKDOWN_PATH = Path(os.getenv("NOVA_LT_MEMORY_PATH", str(APP_DIR / "lt-memory.md"))).expanduser()
 MODEL_STATE_PATH = APP_DIR / "model_state.json"
 ONBOARD_CONFIG_PATH = Path(os.getenv("NOVA_ONBOARD_CONFIG", str(APP_DIR / "onboard_config.json"))).expanduser()
 PERMISSIONS_PATH = Path(os.getenv("NOVA_PERMISSIONS_PATH", str(APP_DIR / "permissions.json"))).expanduser()
@@ -93,7 +94,7 @@ BASE_DYNAMIC_DELAY = round(0.05 * RESERVE_STRICTNESS_FACTOR, 4) # 0.0525s base i
 
 # Context/memory lifecycle — tightened by 5%
 MAX_CONTEXT_TOKENS = int(os.getenv("NOVA_MAX_CONTEXT_TOKENS", "16384"))
-CONTEXT_ROLLOVER_RATIO = float(os.getenv("NOVA_CONTEXT_ROLLOVER_RATIO", "0.855"))   # 5% stricter than 0.90
+CONTEXT_ROLLOVER_RATIO = float(os.getenv("NOVA_CONTEXT_ROLLOVER_RATIO", "0.80"))   # 80% context rollover trigger
 CONTEXT_ROLLOVER_FRACTION = float(os.getenv("NOVA_CONTEXT_ROLLOVER_FRACTION", "0.40"))
 MEMORY_COMPACTION_INTERVAL_SECONDS = int(os.getenv("NOVA_MEMORY_COMPACTION_INTERVAL", "3420"))  # 5% stricter than 3600
 MEMORY_COMPACTION_MAX_CHARS = int(os.getenv("NOVA_MEMORY_MAX_CHARS", "22800"))      # 5% stricter than 24000
