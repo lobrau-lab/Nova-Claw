@@ -35,12 +35,21 @@ class FakeResponse:
 
 class OmlxBackendTests(unittest.TestCase):
     def test_default_model_is_the_embedded_qwen(self):
-        self.assertEqual(
-            config.DEFAULT_MODEL,
-            "mlx-community/Qwen3.5-35B-A3B-4bit",
-        )
-        self.assertEqual(config.MODEL_BACKEND, "embedded")
-        self.assertFalse(config.ENABLE_OFFLINE_FALLBACK)
+        import importlib
+        import os
+
+        with patch.dict(os.environ, {"NOVA_IGNORE_MODEL_STATE": "1"}):
+            importlib.reload(config)
+            try:
+                self.assertEqual(
+                    config.DEFAULT_MODEL,
+                    "mlx-community/Qwen3.5-35B-A3B-4bit",
+                )
+                self.assertEqual(config.MODEL_BACKEND, "embedded")
+                self.assertFalse(config.ENABLE_OFFLINE_FALLBACK)
+            finally:
+                os.environ.pop("NOVA_IGNORE_MODEL_STATE", None)
+                importlib.reload(config)
 
     @patch("core.residency.urllib.request.urlopen", return_value=FakeResponse())
     def test_translates_openai_tool_calls(self, urlopen):

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Unified Mission Control HUD launcher for Nova-Claw + EVR-Universe Universal Model Server.
+set -eu
+
+SCRIPT_PATH="$0"
+if [ -L "$SCRIPT_PATH" ]; then
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+fi
+NOVA_HOME="${DEEPCLAW_HOME:-$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)}"
+exec "$NOVA_HOME/scripts/claw" hud "$@"

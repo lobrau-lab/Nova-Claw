@@ -357,8 +357,18 @@ class ModelResidencyManager:
 
     @staticmethod
     def _resolve_omlx_api_key() -> str:
-        """Resolve oMLX API key with OMLX_API_KEY env var taking precedence over config."""
-        return os.getenv("OMLX_API_KEY") or getattr(config, "OMLX_API_KEY", "") or ""
+        """Resolve oMLX/evrd API key with OMLX_API_KEY env var taking precedence over config."""
+        key = os.getenv("OMLX_API_KEY") or getattr(config, "OMLX_API_KEY", "") or ""
+        if key:
+            return key
+        if ":8080" in getattr(config, "OMLX_URL", ""):
+            evr_token = os.path.join(os.path.expanduser("~"), ".evr", "auth_token")
+            try:
+                with open(evr_token, "r", encoding="utf-8") as fh:
+                    return fh.read().strip()
+            except OSError:
+                pass
+        return ""
 
     @staticmethod
     def _sanitize_omlx_detail(text: str, api_key: str) -> str:
@@ -617,11 +627,18 @@ class ModelResidencyManager:
                 },
             })
 
+        content = message.get("content", "") or ""
+        if not tool_calls and content:
+            extracted = self._extract_tool_calls(content)
+            if extracted:
+                tool_calls = extracted
+                content = ""
+
         usage = result.get("usage") or {}
         return {
             "message": {
                 "role": message.get("role", "assistant"),
-                "content": message.get("content", "") or "",
+                "content": content,
                 "tool_calls": tool_calls,
             },
             "eval_count": usage.get("completion_tokens", 0),

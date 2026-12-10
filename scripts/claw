@@ -1,5 +1,5 @@
 #!/bin/sh
-# Thin launcher: the repository's nova.py owns command parsing.
+# Unified launcher for Nova-Claw + EVR-Universe Universal Model Server.
 set -eu
 
 SCRIPT_PATH="$0"
@@ -7,6 +7,10 @@ if [ -L "$SCRIPT_PATH" ]; then
   SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
 fi
 NOVA_HOME="${DEEPCLAW_HOME:-$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)}"
+PROJECTS_ROOT="$(CDPATH= cd -- "$NOVA_HOME/.." && pwd)"
+EVR_ROOT="${EVR_ROOT:-$PROJECTS_ROOT/evr-universe}"
+EVR_URL="${EVR_URL:-http://127.0.0.1:8080}"
+
 if [ -n "${DEEPCLAW_PYTHON:-}" ]; then
   PY="$DEEPCLAW_PYTHON"
 elif [ -x "$NOVA_HOME/venv/bin/python" ]; then
@@ -22,8 +26,44 @@ if [ -z "$PY" ]; then
   exit 127
 fi
 
+start_evr_universal() {
+  DISCOVER="$EVR_ROOT/server/adapters/discover_providers.py"
+  PROVIDERS="$EVR_ROOT/providers.json"
+  EVR_BIN="$EVR_ROOT/server/server"
+
+  if [ -f "$DISCOVER" ]; then
+    "$PY" "$DISCOVER" --providers-file "$PROVIDERS" --python "$PY" >/dev/null 2>&1 || true
+  fi
+
+  if [ -x "$EVR_BIN" ]; then
+    TOKEN=""
+    if [ -f "$HOME/.evr/auth_token" ]; then
+      TOKEN="$(tr -d '\r\n' < "$HOME/.evr/auth_token")"
+    fi
+    if ! curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
+      mkdir -p "$HOME/.evr"
+      EVR_PROVIDERS_FILE="$PROVIDERS" EVR_WORKSPACE_ROOT="$PROJECTS_ROOT" \
+        nohup "$EVR_BIN" >>"$HOME/.evr/evrd.log" 2>&1 </dev/null &
+      i=0
+      while [ "$i" -lt 25 ]; do
+        if curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.2
+        i=$((i + 1))
+      done
+    fi
+    export OMLX_URL="$EVR_URL"
+    if [ -n "$TOKEN" ]; then
+      export OMLX_API_KEY="$TOKEN"
+    fi
+  fi
+}
+
 if [ "$#" -eq 0 ]; then
-  exec "$PY" "$NOVA_HOME/nova.py" repl
+  start_evr_universal
+  export NOVA_IGNORE_MODEL_STATE=1
+  exec "$PY" "$NOVA_HOME/nova.py" pick-launch repl
 fi
 
 case "$1" in
@@ -35,7 +75,18 @@ case "$1" in
     shift
     exec "$PY" "$NOVA_HOME/nova.py" jobs "$@"
     ;;
-  repl|status|hud|clean|doctor|live|train|ask|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|continue|discard-task|--help|-h|--api-version)
+  repl|hud)
+    MODE="$1"
+    shift
+    start_evr_universal
+    export NOVA_IGNORE_MODEL_STATE=1
+    exec "$PY" "$NOVA_HOME/nova.py" pick-launch "$MODE" "$@"
+    ;;
+  ask)
+    start_evr_universal
+    exec "$PY" "$NOVA_HOME/nova.py" "$@"
+    ;;
+  status|clean|doctor|live|train|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|continue|discard-task|onboard|obsidian|outbox|config|tools|mcp|self-check|minutes|pick-launch|--help|-h|--api-version)
     exec "$PY" "$NOVA_HOME/nova.py" "$@"
     ;;
   *)

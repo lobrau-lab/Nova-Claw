@@ -51,6 +51,54 @@ from core.job_store import JobStore
 from core.supervisor import get_supervisor, shutdown_supervisor
 
 NOVA_CLI_API = "1"
+SESSION_HISTORY_LIMIT = 20
+
+
+def _session_path() -> Path:
+    return config.APP_DIR / "last_session.json"
+
+
+def _load_session(assistant: NovaVoiceAssistant) -> int:
+    path = _session_path()
+    if not path.is_file():
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        hist = data.get("history") or []
+        valid = [
+            {"role": str(m["role"]), "content": str(m["content"])}
+            for m in hist
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+        ][-SESSION_HISTORY_LIMIT:]
+        if valid:
+            assistant.history = valid
+        return len(valid)
+    except Exception:
+        return 0
+
+
+def _save_session(assistant: NovaVoiceAssistant) -> None:
+    path = _session_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "model": getattr(assistant.residency, "model_name", config.DEFAULT_MODEL),
+            "backend": getattr(assistant.residency, "backend", config.MODEL_BACKEND),
+            "history": list(getattr(assistant, "history", []))[-SESSION_HISTORY_LIMIT:],
+            "updated_at": time.time(),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+def _clear_session() -> None:
+    try:
+        _session_path().unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _build_assistant_from_args(args: argparse.Namespace) -> NovaVoiceAssistant:
@@ -228,11 +276,16 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
 
 def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
     assistant = _build_assistant_from_args(args) if args else NovaVoiceAssistant()
+    restored = 0 if getattr(args, "new_session", False) else _load_session(assistant)
+    if getattr(args, "new_session", False):
+        _clear_session()
     print("\033[1;35m╭────────────────────────────────────────────────────────────────────╮\033[0m")
     print("\033[1;35m│\033[0m  \033[1;37m🐺 CLAW / NOVA · Interactive Agent REPL (Apple M5 MLX)\033[0m            \033[1;35m│\033[0m")
     print("\033[1;35m│\033[0m  Commands: /clear, /status, /hud, /jobs, /model <name>, /note     \033[1;35m│\033[0m")
     print("\033[1;35m│\033[0m            /continue <id>, /discard-task <id>, /exit               \033[1;35m│\033[0m")
     print("\033[1;35m╰────────────────────────────────────────────────────────────────────╯\033[0m")
+    if restored:
+        print(f"\033[90m[Resumed persistent session: {restored} prior messages · use /new to start fresh]\033[0m")
     while True:
         try:
             line = input("\n\033[1;34mclaw>\033[0m ").strip()
@@ -245,6 +298,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
             break
         if line in ("/clear", "/new"):
             assistant.reset_history()
+            _clear_session()
             print("Conversation history cleared.")
             continue
         if line == "/status":
@@ -290,6 +344,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
             cmd_discard_task(line.partition(" ")[2].strip())
             continue
         ans = assistant.process_command(line, voice_output=voice)
+        _save_session(assistant)
         st = assistant.last_stats
         if st.get("tokens_per_sec"):
             print(f"  \033[90m[{st.get('eval_count', 0)} tok · {st['tokens_per_sec']} tok/s · {st.get('duration_sec', 0)}s]\033[0m")
@@ -418,6 +473,10 @@ def _execute_command(args: argparse.Namespace) -> None:
         cmd_status()
     elif args.command == "hud":
         assistant = _build_assistant_from_args(args)
+        if getattr(args, "new_session", False):
+            _clear_session()
+        else:
+            _load_session(assistant)
         run_hud(assistant=assistant, once=args.once, voice=args.voice)
     elif args.command == "repl":
         cmd_repl(voice=args.voice, args=args)
@@ -579,6 +638,28 @@ def _execute_command(args: argparse.Namespace) -> None:
         raise SystemExit(0 if cmd_benchmark() else 1)
     elif args.command == "doctor":
         raise SystemExit(cmd_doctor())
+    elif args.command == "pick-launch":
+        from core.model_discovery import choose_universal_model
+        evr_url = os.getenv("EVR_URL", "http://127.0.0.1:8080").rstrip("/")
+        chosen = choose_universal_model(evr_url=evr_url)
+        if not chosen:
+            raise SystemExit(1)
+        config.OMLX_URL = evr_url
+        config.MODEL_BACKEND = "omlx"
+        config.DEFAULT_MODEL = chosen
+        os.environ["OMLX_URL"] = evr_url
+        os.environ["NOVA_MODEL_BACKEND"] = "omlx"
+        os.environ["NOVA_MODEL"] = chosen
+        print(f"\n\033[1;32m✔ Serving '{chosen}' via EVR Universal Server ({evr_url}) -> Nova-Claw ({args.target_mode})\033[0m\n")
+        if args.target_mode == "hud":
+            assistant = _build_assistant_from_args(args)
+            if getattr(args, "new_session", False):
+                _clear_session()
+            else:
+                _load_session(assistant)
+            run_hud(assistant=assistant, once=getattr(args, "once", False), voice=getattr(args, "voice", False))
+        else:
+            cmd_repl(voice=getattr(args, "voice", False), args=args)
     elif args.command == "jobs":
         cmd_jobs(status=args.status, limit=args.limit)
 
@@ -594,10 +675,12 @@ def main():
     hud_p = subparsers.add_parser("hud", help="Launch live full-screen Mission Control HUD & Agentic Runner")
     hud_p.add_argument("--once", action="store_true", help="Render single HUD snapshot and exit")
     hud_p.add_argument("--voice", action="store_true", help="Enable spoken voice output in HUD")
+    hud_p.add_argument("--new", dest="new_session", action="store_true", help="Start a fresh conversation instead of resuming last session")
     _add_shared_runtime_flags(hud_p)
 
     repl_p = subparsers.add_parser("repl", help="Start interactive multi-turn agent REPL")
     repl_p.add_argument("--voice", action="store_true", help="Enable spoken voice output in REPL")
+    repl_p.add_argument("--new", dest="new_session", action="store_true", help="Start a fresh conversation instead of resuming last session")
     _add_shared_runtime_flags(repl_p)
 
     live_p = subparsers.add_parser("live", help="Run live voice assistant loop (Whisper STT + Voice Clone / TTS)")
@@ -660,6 +743,12 @@ def main():
     subparsers.add_parser("clean", help="Clean developer and app caches")
     subparsers.add_parser("benchmark", help="Run deterministic harness checks")
     subparsers.add_parser("doctor", help="Check the Nova installation and runtime configuration")
+    pick_p = subparsers.add_parser("pick-launch", help="Pick a model from EVR universal server and launch REPL or HUD")
+    pick_p.add_argument("target_mode", nargs="?", choices=("repl", "hud"), default="repl")
+    pick_p.add_argument("--once", action="store_true")
+    pick_p.add_argument("--voice", action="store_true")
+    pick_p.add_argument("--new", dest="new_session", action="store_true")
+    _add_shared_runtime_flags(pick_p)
     subparsers.add_parser("agent-card", help="Print Google A2A /.well-known/agent.json card")
     a2a_p = subparsers.add_parser("serve-a2a", help="Serve the local A2A JSON-RPC/SSE daemon")
     a2a_p.add_argument("--port", type=int, default=8090)

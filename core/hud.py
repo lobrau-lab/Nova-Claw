@@ -11,6 +11,7 @@ skew the border, rewrites only the prompt row while you type, and refreshes
 telemetry asynchronously on a 1 Hz background thread off the typing path.
 """
 
+import json
 import os
 import re
 import sys
@@ -300,6 +301,10 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
         )
     if stripped in ("/clear", "/new"):
         agent.reset_history()
+        try:
+            (config.APP_DIR / "last_session.json").unlink(missing_ok=True)
+        except Exception:
+            pass
         return False, "Conversation history cleared."
     if stripped == "/status":
         live = telemetry or collect_telemetry(len(agent.governor.store.get_active_jobs()))
@@ -619,6 +624,20 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
                 elif cmd:
                     paint(_snapshot(agent, "", 0, f"Running: {cmd} ...", current_telemetry))
                     last_resp = agent.process_command(cmd, voice_output=voice)
+                    try:
+                        sess_path = config.APP_DIR / "last_session.json"
+                        sess_path.parent.mkdir(parents=True, exist_ok=True)
+                        sess_path.write_text(
+                            json.dumps({
+                                "model": getattr(agent.residency, "model_name", config.DEFAULT_MODEL),
+                                "backend": getattr(agent.residency, "backend", config.MODEL_BACKEND),
+                                "history": list(getattr(agent, "history", []))[-20:],
+                                "updated_at": time.time(),
+                            }, indent=2),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
                     dirty = True
             if done:
                 break

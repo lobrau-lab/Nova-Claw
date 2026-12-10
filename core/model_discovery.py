@@ -276,3 +276,42 @@ def download_official_google_model(
             "kaggle_handle": kaggle_handle,
             "error": f"Google HF failed ({hf_error}); Kaggle fallback failed ({exc})",
         }
+
+
+def choose_universal_model(evr_url: str = "http://127.0.0.1:8080") -> Optional[str]:
+    """Query EVR universal server (/v1/models) and prompt user to select a system-wide model."""
+    prev_url = config.OMLX_URL
+    config.OMLX_URL = evr_url.rstrip("/")
+    try:
+        entries = [
+            e for e in list_omlx_models()
+            if e["id"] not in ("nova-claw", "engram-threadline", "evr-local")
+        ]
+    finally:
+        config.OMLX_URL = prev_url
+
+    if not entries:
+        print(f"No models found on EVR universal server ({evr_url}).")
+        return None
+
+    print(f"\n\033[1;36m=== EVR-UNIVERSE UNIVERSAL MODEL LOADER ({evr_url}) ===\033[0m")
+    print("  Select a system-wide model to serve into Nova-Claw:\n")
+    for idx, entry in enumerate(entries, 1):
+        print(f"  [{idx:>2}] {entry['id']}")
+    print()
+
+    while True:
+        try:
+            raw = input(f"\033[1;33mSelect model [1-{len(entries)}] (or 'q' to quit): \033[0m").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if raw.lower() in ("q", "quit", "exit"):
+            return None
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(entries):
+                return entries[idx]["id"]
+        elif any(e["id"] == raw for e in entries):
+            return raw
+        print(f"Invalid selection '{raw}'. Enter a number from 1 to {len(entries)}.")
