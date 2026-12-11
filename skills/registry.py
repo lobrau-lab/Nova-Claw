@@ -51,6 +51,30 @@ class SkillRegistry:
     def list_definitions(self) -> List[Dict[str, Any]]:
         return [s.to_ollama_definition() for s in self._skills.values()]
 
+    def match_skills(self, prompt: str, top_k: int = 3) -> List[Skill]:
+        """Autonomously match relevant skills from natural-language intent without '/' commands."""
+        import re as _re
+        stop = {"a", "an", "the", "to", "for", "of", "in", "on", "with", "and", "or", "is", "are", "my", "me", "it", "do"}
+        q_tokens = {t for t in _re.findall(r"[a-z0-9]+", str(prompt or "").lower()) if len(t) > 1 and t not in stop}
+        if not q_tokens:
+            return []
+        scored: List[tuple[int, Skill]] = []
+        for skill in self._skills.values():
+            name_tokens = {t for t in _re.findall(r"[a-z0-9]+", skill.name.lower()) if t not in stop}
+            desc_tokens = {t for t in _re.findall(r"[a-z0-9]+", skill.description.lower()) if len(t) > 1 and t not in stop}
+            props = (skill.parameters or {}).get("properties", {})
+            prop_tokens = {
+                t
+                for k, v in props.items()
+                for t in _re.findall(r"[a-z0-9]+", f"{k} {v.get('description', '')}".lower())
+                if len(t) > 1 and t not in stop
+            }
+            score = 3 * len(q_tokens & name_tokens) + 2 * len(q_tokens & desc_tokens) + len(q_tokens & prop_tokens)
+            if score > 0:
+                scored.append((score, skill))
+        scored.sort(key=lambda item: (-item[0], item[1].name))
+        return [skill for _, skill in scored[:max(1, top_k)]]
+
     def execute(self, name: str, args: Dict[str, Any], observer: Optional[Callable[[Dict[str, Any]], None]] = None) -> str:
         started = time.monotonic()
         event = {"tool": name, "valid": False, "success": False}

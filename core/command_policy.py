@@ -15,8 +15,14 @@ class CommandDecision:
 
 
 _DESTRUCTIVE = re.compile(
-    r"(?:\bsudo\b|\brm\s+(?:-[^\s]*[rf][^\s]*\s+|--(?:recursive|force)\b)|"
-    r"\b(?:mkfs|diskutil\s+eraseDisk|shutdown|reboot|halt)\b)",
+    r"(?:\bsudo\b|"
+    r"\b(?:rm|rmdir|unlink|srm|shred|trash)\b|"
+    r"\bfind\b[^\n;|&]*\s-delete\b|"
+    r"\bgit\s+(?:clean\s+-[^\s]*f|reset\s+--hard)\b|"
+    r"\btruncate\b|"
+    r"\bdd\b[^\n;|&]*\bof=|"
+    r"\b(?:os\.(?:remove|unlink|rmdir)|shutil\.rmtree|\.unlink\(|fs\.(?:rm|unlink)(?:Sync)?)\b|"
+    r"\b(?:mkfs|diskutil\s+erase\w*|shutdown|reboot|halt)\b)",
     re.IGNORECASE,
 )
 _EXTERNAL = re.compile(

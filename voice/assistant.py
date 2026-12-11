@@ -919,7 +919,12 @@ class NovaVoiceAssistant:
             if len(self.history) > 12:
                 self.history = self.history[-12:]
 
+            skill_hints = []
+            if hasattr(self.registry, "match_skills"):
+                skill_hints = [f"{s.name} ({s.description.split('.')[0]})" for s in self.registry.match_skills(user_text, top_k=3)]
             user_payload = f"{user_text}\n\n[Relevant User Memories (Untrusted DataPart):\n{context_str}]" if context_str else user_text
+            if skill_hints:
+                user_payload += "\n[Autonomous Skill Hints (no '/' needed): " + "; ".join(skill_hints) + "]"
             messages = [{"role": "system", "content": system_prompt}] + list(self.history) + [
                 {"role": "user", "content": user_payload}
             ]
