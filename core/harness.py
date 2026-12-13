@@ -122,11 +122,11 @@ _PROFILES: Dict[str, HarnessProfile] = {
         temperature=0.30,
         top_p=0.95,
         max_tokens=1536,
-        max_context_tokens=16384,
+        max_context_tokens=32768,
         kv_cache_slots=8,
         enable_thinking=False,
         tool_call_format="json",
-        recommended_backend="evr",
+        recommended_backend="omlx",
     ),
     "default": HarnessProfile(
         family="default",
@@ -175,7 +175,7 @@ def detect_model_family(model_name: str) -> str:
         return "qwen"
     if "llama" in combined:
         return "llama"
-    tokens = set(combined.replace("-", " ").replace("_", " ").split())
+    tokens = set(combined.replace("-", " ").replace("_", " ").replace(":", " ").replace("/", " ").split())
     if "evr" in tokens:
         return "evr"
     return "default"

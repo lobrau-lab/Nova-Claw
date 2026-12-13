@@ -103,3 +103,44 @@ def process_audio_file(
         "filters": filters,
         "size_bytes": dst.stat().st_size if dst.exists() else 0,
     }
+
+
+ACE_MCP_SERVER = Path("/Applications/ACE Studio.app/Contents/Helpers/ace-mcp-server")
+ACE_STUDIO_CLI = Path("/Applications/ACE Studio.app/Contents/Helpers/acestudio-cli")
+
+
+def run_ace_studio(
+    action: str = "status",
+    *,
+    tool_name: str = "",
+    arguments: Optional[Dict[str, Any]] = None,
+    cli_args: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Interact with ACE Studio via its MCP server (`ace-mcp-server`) or CLI (`acestudio-cli`)."""
+    from core.mcp_client import call_mcp_tool, list_mcp_tools
+
+    act = (action or "status").strip().lower()
+    if act == "status":
+        return {
+            "ace_mcp_server": str(ACE_MCP_SERVER),
+            "ace_mcp_installed": ACE_MCP_SERVER.exists(),
+            "acestudio_cli": str(ACE_STUDIO_CLI),
+            "acestudio_cli_installed": ACE_STUDIO_CLI.exists(),
+        }
+    if act == "mcp_tools":
+        return {"tools": list_mcp_tools("ace-studio")}
+    if act == "mcp_call":
+        if not tool_name:
+            raise ValueError("tool_name is required for action='mcp_call'")
+        return call_mcp_tool("ace-studio", tool_name, arguments or {})
+    if act == "cli":
+        if not ACE_STUDIO_CLI.exists():
+            raise FileNotFoundError(f"ACE Studio CLI not found: {ACE_STUDIO_CLI}")
+        cmd = [str(ACE_STUDIO_CLI), *[str(a) for a in (cli_args or [])]]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return {
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "").strip(),
+            "stderr": (proc.stderr or "").strip(),
+        }
+    raise ValueError(f"Unsupported ACE Studio action '{action}'. Use status, mcp_tools, mcp_call, or cli.")

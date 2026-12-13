@@ -294,6 +294,10 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             "  /tools [scan|search <q>]                        Index/search installed CLIs\n"
             "  /minutes <text>                                 Log dictation minutes\n"
             "  /note <text>                                    Save a note to Desktop notes\n"
+            "  /janitor                                        Clear Python caches & stale temp files\n"
+            "  /solo-level                                     Run self-analysis & write report\n"
+            "  /update                                         Apply queued fixes from solo-level report\n"
+            "  /github [commit message]                        Test-gate & push updates to origin main\n"
             "  /status                                         Show RAM, model, lease & job status\n"
             "  /jobs                                           List recent governor jobs\n"
             "  /clear, /new                                    Clear conversation history\n"
@@ -461,6 +465,29 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             mk.add_utterance(line)
         saved = mk.finalize()
         return False, f"Saved minutes -> {saved['desktop_path']} ({saved['counts']})"
+    if stripped == "/janitor":
+        from core.self_improve import run_janitor
+        res = run_janitor()
+        return False, f"Janitor [{res['status']}]: removed {res['removed_entries']} entries, freed {res['freed_mb']} MB."
+    if stripped == "/solo-level":
+        from core.self_improve import run_solo_level
+        res = run_solo_level()
+        return False, (
+            f"Solo-Level: tests_ok={res['tests_ok']}, evrd_ok={res['evrd_ok']}, "
+            f"ace_mcp={res['ace_mcp_ok']}, ace_cli={res['ace_cli_ok']}\n"
+            f"Report -> {res['report_md']}"
+        )
+    if stripped == "/update":
+        from core.self_improve import run_update_from_report
+        res = run_update_from_report()
+        if res.get("status") == "NO_REPORT":
+            return False, res["detail"]
+        return False, f"Update [{res['status']}]: applied={res.get('applied', [])}, skipped={res.get('skipped', [])}"
+    if stripped == "/github" or stripped.startswith("/github "):
+        msg = stripped.partition(" ")[2].strip() or "chore: solo-level verified update"
+        from core.self_improve import run_github_sync
+        res = run_github_sync(message=msg)
+        return False, f"GitHub [{res['status']}]: {res.get('stdout') or res.get('stderr') or res.get('detail', '')}"
     return False, None
 
 

@@ -27,13 +27,19 @@ class MCPRegistry:
         self.path = Path(path or config.MCP_SERVERS_PATH).expanduser()
 
     def load(self) -> Dict[str, Dict[str, Any]]:
+        servers: Dict[str, Dict[str, Any]] = {}
+        ace_mcp = Path("/Applications/ACE Studio.app/Contents/Helpers/ace-mcp-server")
+        if ace_mcp.exists():
+            servers["ace-studio"] = {"transport": "stdio", "command": [str(ace_mcp)]}
         if not self.path.exists():
-            return {}
+            return servers
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
+            if isinstance(raw, dict):
+                servers.update(raw)
         except Exception:
-            return {}
+            pass
+        return servers
 
     def save(self, servers: Dict[str, Dict[str, Any]]) -> Path:
         self.path.parent.mkdir(parents=True, exist_ok=True)

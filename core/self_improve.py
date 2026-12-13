@@ -124,3 +124,179 @@ def self_patch_with_gate(
         "rolled_back": False,
         "output": output,
     }
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def record_experience(action: str, outcome: str, *, success: bool, detail: str = "") -> Path:
+    """Append a structured outcome entry to the Hermes-style experience ledger (quarantined from weights)."""
+    import json
+    import time
+
+    ledger = config.APP_DIR / "experience_ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "ts": time.time(),
+        "action": action,
+        "outcome": outcome,
+        "success": bool(success),
+        "detail": detail[:600],
+    }
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return ledger
+
+
+def run_janitor(*, max_age_hours: float = 24.0) -> Dict[str, Any]:
+    """Safely clear Python caches and stale temp staging files without touching active models or weights."""
+    import shutil
+    import time
+
+    removed = 0
+    freed_bytes = 0
+    cutoff = time.time() - max_age_hours * 3600.0
+
+    for root in (_repo_root(), Path("/Users/tk/projects/evr-universe")):
+        if not root.is_dir():
+            continue
+        for cache_dir in list(root.rglob("__pycache__")) + list(root.rglob(".pytest_cache")):
+            if "venv" in cache_dir.parts:
+                continue
+            try:
+                size = sum(f.stat().st_size for f in cache_dir.rglob("*") if f.is_file())
+                shutil.rmtree(cache_dir, ignore_errors=True)
+                removed += 1
+                freed_bytes += size
+            except OSError:
+                continue
+
+    for item in Path("/tmp").glob("nova_*"):
+        try:
+            if item.stat().st_mtime < cutoff:
+                if item.is_dir():
+                    size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    size = item.stat().st_size
+                    item.unlink(missing_ok=True)
+                removed += 1
+                freed_bytes += size
+        except OSError:
+            continue
+
+    return {
+        "status": "OK",
+        "removed_entries": removed,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+    }
+
+
+def run_solo_level() -> Dict[str, Any]:
+    """Self-analysis audit: runs unit tests, checks evrd/ACE Studio/ledger, and writes improvement report."""
+    import json
+    import time
+    import urllib.request
+
+    root = _repo_root()
+    test_cmd = [sys.executable, "-m", "unittest", "test_command_policy", "test_tool_contracts", "test_nova"]
+    proc = subprocess.run(test_cmd, cwd=str(root), capture_output=True, text=True, timeout=120)
+    tests_ok = proc.returncode == 0
+
+    evrd_ok = False
+    try:
+        tok_file = Path.home() / ".evr" / "auth_token"
+        headers = {"Authorization": f"Bearer {tok_file.read_text().strip()}"} if tok_file.is_file() else {}
+        req = urllib.request.Request(f"{config.OMLX_URL}/v1/models", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            evrd_ok = resp.status == 200
+    except Exception:
+        evrd_ok = False
+
+    ace_mcp_ok = Path("/Applications/ACE Studio.app/Contents/Helpers/ace-mcp-server").exists()
+    ace_cli_ok = Path("/Applications/ACE Studio.app/Contents/Helpers/acestudio-cli").exists()
+
+    recommendations: List[Dict[str, Any]] = []
+    if not tests_ok:
+        recommendations.append({"id": "fix_tests", "action": "manual_review", "detail": (proc.stderr or proc.stdout)[-400:]})
+    if not evrd_ok:
+        recommendations.append({"id": "start_evrd", "action": "check_evrd", "detail": f"evrd not reachable at {config.OMLX_URL}"})
+    if not ace_mcp_ok or not ace_cli_ok:
+        recommendations.append({"id": "check_ace", "action": "check_ace", "detail": "ACE Studio helper binary missing"})
+    if not recommendations:
+        recommendations.append({"id": "healthy", "action": "noop", "detail": "All core checks passed."})
+
+    report = {
+        "generated_at": time.time(),
+        "tests_ok": tests_ok,
+        "evrd_ok": evrd_ok,
+        "ace_mcp_ok": ace_mcp_ok,
+        "ace_cli_ok": ace_cli_ok,
+        "recommendations": recommendations,
+    }
+    json_path = config.APP_DIR / "solo_level_report.json"
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    md_path = config.ensure_desktop_storage_dir() / "solo_level_report.md"
+    md_lines = [
+        "# Nova-Claw Solo-Level Report",
+        f"- Tests OK: `{tests_ok}`",
+        f"- evrd (`{config.OMLX_URL}`): `{evrd_ok}`",
+        f"- ACE Studio MCP / CLI: `{ace_mcp_ok}` / `{ace_cli_ok}`",
+        "",
+        "## Recommendations",
+        *[f"- **{r['id']}** (`{r['action']}`): {r['detail']}" for r in recommendations],
+    ]
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    record_experience("solo_level", "completed", success=tests_ok, detail=str(json_path))
+    return {**report, "report_json": str(json_path), "report_md": str(md_path)}
+
+
+def run_update_from_report() -> Dict[str, Any]:
+    """Execute safe queued recommendations from the latest /solo-level report."""
+    import json
+
+    json_path = config.APP_DIR / "solo_level_report.json"
+    if not json_path.is_file():
+        return {"status": "NO_REPORT", "detail": "Run /solo-level first to generate a report."}
+    report = json.loads(json_path.read_text(encoding="utf-8"))
+    applied: List[str] = []
+    skipped: List[str] = []
+    for rec in report.get("recommendations", []):
+        action = rec.get("action")
+        if action == "self_patch" and rec.get("path") and rec.get("old_string") and rec.get("new_string"):
+            res = self_patch_with_gate(rec["path"], rec["old_string"], rec["new_string"])
+            applied.append(f"{rec['id']}: {res['status']}")
+        elif action == "noop":
+            applied.append("healthy: no patches needed")
+        else:
+            skipped.append(f"{rec.get('id')}: {rec.get('detail')}")
+    return {"status": "OK", "applied": applied, "skipped": skipped}
+
+
+def run_github_sync(*, message: str = "chore: solo-level verified update") -> Dict[str, Any]:
+    """Run unit tests, then stage/commit/push Nova-Claw changes to origin main (never force-pushing)."""
+    root = _repo_root()
+    test_proc = subprocess.run(
+        [sys.executable, "-m", "unittest", "test_command_policy", "test_tool_contracts", "test_nova"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if test_proc.returncode != 0:
+        return {"status": "ABORTED_TEST_FAILURE", "detail": (test_proc.stderr or test_proc.stdout)[-500:]}
+
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=15)
+    if status.stdout.strip():
+        subprocess.run(["git", "add", "-A"], cwd=str(root), check=False, timeout=15)
+        subprocess.run(["git", "commit", "-m", message], cwd=str(root), capture_output=True, text=True, timeout=30)
+
+    push = subprocess.run(["git", "push", "origin", "main"], cwd=str(root), capture_output=True, text=True, timeout=60)
+    return {
+        "status": "PUSHED" if push.returncode == 0 else "PUSH_FAILED",
+        "stdout": push.stdout.strip(),
+        "stderr": push.stderr.strip(),
+    }

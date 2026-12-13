@@ -92,8 +92,8 @@ RESERVE_RAM_MB = round(3072.0 * RESERVE_STRICTNESS_FACTOR, 1)  # 3225.6 MB minim
 MAX_SWAP_MB = round(2048.0 * STRICTNESS_FACTOR, 1)             # 1945.6 MB swap trigger point
 BASE_DYNAMIC_DELAY = round(0.05 * RESERVE_STRICTNESS_FACTOR, 4) # 0.0525s base interval
 
-# Context/memory lifecycle — tightened by 5%
-MAX_CONTEXT_TOKENS = int(os.getenv("NOVA_MAX_CONTEXT_TOKENS", "16384"))
+# Context/memory lifecycle — tightened by 5% (32k baseline)
+MAX_CONTEXT_TOKENS = int(os.getenv("NOVA_MAX_CONTEXT_TOKENS", "32768"))
 CONTEXT_ROLLOVER_RATIO = float(os.getenv("NOVA_CONTEXT_ROLLOVER_RATIO", "0.80"))   # 80% context rollover trigger
 CONTEXT_ROLLOVER_FRACTION = float(os.getenv("NOVA_CONTEXT_ROLLOVER_FRACTION", "0.40"))
 MEMORY_COMPACTION_INTERVAL_SECONDS = int(os.getenv("NOVA_MEMORY_COMPACTION_INTERVAL", "3420"))  # 5% stricter than 3600
@@ -114,6 +114,57 @@ KV_CACHE_MAX_BYTES = int(MAX_SAFE_RAM_MB * (0.25 * STRICTNESS_FACTOR) * 1024 * 1
 
 # Curated Model Catalog for Choice, Download & Auto-Tuning
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
+    "evr-code": {
+        "family": "evr",
+        "variant": "code",
+        "repo_id": "evr/evr-model-b-code",
+        "omlx_id": "evr/evr-model-b-code",
+        "aliases": ["evr:code", "evr-code", "evr-model-b-code", "evr/evr-model-b-code", "evr:b"],
+        "backend": "omlx",
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "max_tokens": 1536,
+        "max_context_tokens": 32768,
+        "kv_slots": 8,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "system"],
+        "required_memory_mb": 14000,
+        "description": "EVR Model B Code (Stage-5 int8) via evrd.",
+    },
+    "evr-chat": {
+        "family": "evr",
+        "variant": "chat",
+        "repo_id": "evr/evr-model-a-chat",
+        "omlx_id": "evr/evr-model-a-chat",
+        "aliases": ["evr:chat", "evr-chat", "evr-model-a-chat", "evr/evr-model-a-chat", "evr:a"],
+        "backend": "omlx",
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "max_tokens": 1536,
+        "max_context_tokens": 32768,
+        "kv_slots": 8,
+        "enable_thinking": False,
+        "capabilities": ["chat", "creative"],
+        "required_memory_mb": 14000,
+        "description": "EVR Model A Chat (Stage-5 int8) via evrd.",
+    },
+    "evr-auto": {
+        "family": "evr",
+        "variant": "auto",
+        "repo_id": "evr/auto",
+        "omlx_id": "evr/auto",
+        "aliases": ["evr:auto", "evr-auto", "evr/auto"],
+        "backend": "omlx",
+        "temperature": 0.4,
+        "top_p": 0.95,
+        "max_tokens": 1536,
+        "max_context_tokens": 32768,
+        "kv_slots": 8,
+        "enable_thinking": False,
+        "capabilities": ["coding", "chat", "routing"],
+        "required_memory_mb": 14000,
+        "description": "EVR Neural Auto-Router (Model A/B) via evrd.",
+    },
     "qwen2.5": {
         "family": "qwen",
         "variant": "qwen2.5",
@@ -266,7 +317,7 @@ def load_persisted_model_state() -> Dict[str, Any]:
 
 # Model & Neural Runtime
 MODEL_BACKEND = os.getenv("NOVA_MODEL_BACKEND", "embedded").lower()
-OMLX_URL = os.getenv("OMLX_URL", "http://127.0.0.1:8000").rstrip("/")
+OMLX_URL = os.getenv("OMLX_URL", "http://127.0.0.1:8080").rstrip("/")
 OMLX_API_KEY = os.getenv("OMLX_API_KEY") or _local_omlx_api_key()
 ENABLE_OFFLINE_FALLBACK = os.getenv("NOVA_ENABLE_OFFLINE_FALLBACK", "0") == "1"
 ENABLE_EXTERNAL_SKILLS = os.getenv("NOVA_ENABLE_EXTERNAL_SKILLS", "1") == "1"

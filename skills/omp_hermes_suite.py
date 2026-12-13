@@ -169,15 +169,12 @@ def handle_manage_plugins(
     if act == "list":
         installed_plugins = [p.name for p in sorted(config.PLUGINS_DIR.glob("*")) if not p.name.startswith(".")]
         installed_skills = [p.stem for p in sorted(config.SKILLS_DIR.glob("*.py")) if not p.name.startswith("_")]
-        agent_skills = []
-        agent_skills_root = Path(__file__).resolve().parent.parent / ".agents" / "skills"
-        if agent_skills_root.is_dir():
-            agent_skills = [d.name for d in sorted(agent_skills_root.iterdir()) if d.is_dir()]
+        agent_skills = sorted(_discover_playbook_dirs().keys())
         return json.dumps({
             "plugins_dir": str(config.PLUGINS_DIR),
             "installed_plugins": installed_plugins,
             "dynamic_skills": installed_skills,
-            "omp_hermes_agent_skills": agent_skills,
+            "omp_hermes_opencode_skills": agent_skills,
         }, indent=2)
 
     if act == "install":
@@ -204,15 +201,31 @@ def handle_manage_plugins(
     return f"Error: unsupported plugin action '{act}'. Use list or install."
 
 
+def _discover_playbook_dirs() -> Dict[str, Path]:
+    roots = [
+        Path.home() / ".hermes" / "skills",
+        Path.home() / ".omp" / "skills",
+        Path.home() / ".config" / "opencode" / "skills",
+        Path.home() / ".agents" / "skills",
+        Path(__file__).resolve().parent.parent / ".agents" / "skills",
+    ]
+    candidates: Dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for d in sorted(root.iterdir()):
+                if d.is_dir() and (d / "SKILL.md").is_file():
+                    candidates[d.name.lower()] = d / "SKILL.md"
+        except OSError:
+            continue
+    return candidates
+
+
 def handle_use_skill_playbook(skill_name: str, input_text: str = "") -> str:
-    """Loads and applies any installed OMP / Hermes / User SKILL.md playbook on this device."""
+    """Loads and applies any installed OpenCode / OMP / Hermes / User SKILL.md playbook on this device."""
     clean = re.sub(r"^(?:user:|system:)", "", (skill_name or "").strip().lower())
-    skills_root = Path(__file__).resolve().parent.parent / ".agents" / "skills"
-    candidates = {}
-    if skills_root.is_dir():
-        for d in skills_root.iterdir():
-            if d.is_dir() and (d / "SKILL.md").is_file():
-                candidates[d.name.lower()] = d / "SKILL.md"
+    candidates = _discover_playbook_dirs()
     if clean in ("list", "all", ""):
         return json.dumps({"available_playbooks": sorted(candidates.keys())}, indent=2)
     matched = candidates.get(clean)
@@ -227,6 +240,49 @@ def handle_use_skill_playbook(skill_name: str, input_text: str = "") -> str:
     if input_text:
         return f"[Skill Playbook: {matched.parent.name}]\n{body}\n\n[Target Input]:\n{input_text}"
     return f"[Skill Playbook: {matched.parent.name}]\n{body}"
+
+
+def handle_skill_manage(action: str, name: str = "", content: str = "", old_text: str = "", new_text: str = "") -> str:
+    """Hermes-style quarantined skill manager: create, patch, validate, and rollback SKILL.md playbooks."""
+    act = (action or "list").strip().lower()
+    if act == "list":
+        return json.dumps({"skills": sorted(_discover_playbook_dirs().keys())}, indent=2)
+    slug = re.sub(r"[^a-z0-9._-]+", "-", (name or "").strip().lower()).strip("-")
+    if not slug:
+        return "Error: skill name is required."
+    quarantine_dir = config.APP_DIR / "skills_quarantine" / slug
+    live_dir = Path(__file__).resolve().parent.parent / ".agents" / "skills" / slug
+    backup_file = config.APP_DIR / "skills_quarantine" / f"{slug}.SKILL.md.bak"
+    if act == "rollback":
+        if not backup_file.is_file():
+            return f"Error: no rollback backup found for '{slug}'."
+        live_dir.mkdir(parents=True, exist_ok=True)
+        (live_dir / "SKILL.md").write_text(backup_file.read_text(encoding="utf-8"), encoding="utf-8")
+        return f"Rolled back skill '{slug}' from {backup_file}."
+    if act == "create":
+        if not content.strip():
+            return "Error: content is required for action='create'."
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        q_file = quarantine_dir / "SKILL.md"
+        q_file.write_text(content.strip() + "\n", encoding="utf-8")
+        if live_dir.is_dir() and (live_dir / "SKILL.md").is_file():
+            backup_file.parent.mkdir(parents=True, exist_ok=True)
+            backup_file.write_text((live_dir / "SKILL.md").read_text(encoding="utf-8"), encoding="utf-8")
+        live_dir.mkdir(parents=True, exist_ok=True)
+        (live_dir / "SKILL.md").write_text(q_file.read_text(encoding="utf-8"), encoding="utf-8")
+        return f"Promoted skill '{slug}' to {live_dir / 'SKILL.md'} (quarantine={q_file})."
+    if act == "patch":
+        target = live_dir / "SKILL.md"
+        if not target.is_file():
+            return f"Error: skill '{slug}' not found at {target}."
+        current = target.read_text(encoding="utf-8")
+        if not old_text or current.count(old_text) != 1:
+            return f"Error: old_text must match uniquely in {target}."
+        backup_file.parent.mkdir(parents=True, exist_ok=True)
+        backup_file.write_text(current, encoding="utf-8")
+        target.write_text(current.replace(old_text, new_text, 1), encoding="utf-8")
+        return f"Patched skill '{slug}' (backup saved to {backup_file})."
+    return f"Error: unsupported skill_manage action '{act}'. Use list, create, patch, or rollback."
 
 
 def register_omp_hermes_skills(
@@ -430,10 +486,10 @@ def register_omp_hermes_skills(
     registry.register(Skill(
         name="use_skill_playbook",
         description=(
-            "Loads any installed OMP, Hermes, or User skill playbook on this device "
+            "Loads any installed OpenCode, OMP, Hermes, or User skill playbook on this device "
             "(ponytail, static-decision-router, focus-your-energy, generate-fresh-ideas, "
             "get-more-perspectives, ltx-video-prompt-architect, match-my-writing-style, "
-            "agent-creation-and-delegation)."
+            "agent-creation-and-delegation, plus ~/.hermes/skills, ~/.omp/skills, ~/.config/opencode/skills)."
         ),
         parameters={
             "type": "object",
@@ -444,4 +500,50 @@ def register_omp_hermes_skills(
             "required": ["skill_name"],
         },
         handler=handle_use_skill_playbook,
+    ))
+
+    registry.register(Skill(
+        name="skill_manage",
+        description="Hermes-style quarantined skill manager: list, create, patch, or rollback SKILL.md playbooks.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "create", "patch", "rollback"]},
+                "name": {"type": "string", "description": "Skill slug name"},
+                "content": {"type": "string", "description": "Full SKILL.md content for create"},
+                "old_text": {"type": "string", "description": "Exact unique substring to replace for patch"},
+                "new_text": {"type": "string", "description": "Replacement text for patch"},
+            },
+            "required": ["action"],
+        },
+        handler=handle_skill_manage,
+    ))
+
+    registry.register(Skill(
+        name="ace_studio",
+        description=(
+            "Music production bridge for ACE Studio using ace-mcp-server and acestudio-cli "
+            "(status, mcp_tools, mcp_call, cli)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "mcp_tools", "mcp_call", "cli"]},
+                "tool_name": {"type": "string", "description": "MCP tool name when action='mcp_call'"},
+                "arguments_json": {"type": "string", "description": "Optional JSON arguments string for mcp_call"},
+                "cli_args": {"type": "string", "description": "Optional CLI arguments string when action='cli'"},
+            },
+            "required": ["action"],
+        },
+        handler=lambda action="status", tool_name="", arguments_json="", cli_args="": (
+            lambda mod: json.dumps(
+                mod.run_ace_studio(
+                    action=action,
+                    tool_name=tool_name,
+                    arguments=json.loads(arguments_json) if arguments_json.strip() else None,
+                    cli_args=__import__("shlex").split(cli_args) if cli_args.strip() else None,
+                ),
+                indent=2,
+            )
+        )(__import__("skills.audio_studio", fromlist=["run_ace_studio"])),
     ))

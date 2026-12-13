@@ -582,8 +582,9 @@ class ModelResidencyManager:
             method="POST",
         )
         started = time.time()
+        req_timeout = int(os.getenv("NOVA_OMLX_TIMEOUT", "300"))
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with urllib.request.urlopen(request, timeout=req_timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raw_detail = exc.read().decode("utf-8", errors="replace")[:1000]
