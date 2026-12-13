@@ -1,0 +1,140 @@
+#!/bin/sh
+# Standalone foreground launcher for the EVR-Universe Universal Model Server.
+set -eu
+
+SCRIPT_PATH="$0"
+if [ -L "$SCRIPT_PATH" ]; then
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+fi
+NOVA_HOME="${DEEPCLAW_HOME:-$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)}"
+PROJECTS_ROOT="$(CDPATH= cd -- "$NOVA_HOME/.." && pwd)"
+EVR_ROOT="${EVR_ROOT:-$PROJECTS_ROOT/evr-universe}"
+EVR_BIN="${EVR_BIN:-$EVR_ROOT/server/server}"
+PROVIDERS="${EVR_PROVIDERS_FILE:-$EVR_ROOT/providers.json}"
+EVR_MODEL="${EVR_MODEL_PATH:-$PROJECTS_ROOT/models/evr-model-b-code.evrbin}"
+DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr/auto}"
+BUDGET_MB="${EVR_RESIDENCY_BUDGET_MB:-24576}"
+ADDR="${EVR_ADDR:-}"
+HOST=""
+PORT="8080"
+ALLOW_NON_LOOPBACK="${EVR_ALLOW_NON_LOOPBACK:-0}"
+LOG_ACTIVITY="${EVR_LOG_ACTIVITY:-1}"
+DISCOVER=1
+
+if [ -n "${DEEPCLAW_PYTHON:-}" ]; then
+  PY="$DEEPCLAW_PYTHON"
+elif [ -x "$NOVA_HOME/venv/bin/python" ]; then
+  PY="$NOVA_HOME/venv/bin/python"
+else
+  PY="$(command -v python3 2>/dev/null || true)"
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: universal [options] [ip:port]
+
+Options:
+  --addr, -addr <ip:port>     Listen address (default: 127.0.0.1:8080)
+  --port, -p <port>           Listen port (default: 8080)
+  --lan                       Allow non-loopback binding (defaults host to 0.0.0.0 if --addr omitted)
+  --model <path>              Native .evrbin model path for evr-local
+  --default-model <id>        Default routed model ID (default: evr/auto)
+  --providers <path>          Providers JSON file (default: evr-universe/providers.json)
+  --no-discover               Skip discover_providers.py refresh
+  --quiet                     Disable live [LLM] activity logs
+  --help, -h                  Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --addr|-addr)
+      ADDR="$2"
+      shift 2
+      ;;
+    --port|-p)
+      PORT="$2"
+      shift 2
+      ;;
+    --lan|--allow-non-loopback)
+      ALLOW_NON_LOOPBACK=1
+      shift
+      ;;
+    --model)
+      EVR_MODEL="$2"
+      shift 2
+      ;;
+    --default-model)
+      DEFAULT_MODEL="$2"
+      shift 2
+      ;;
+    --providers)
+      PROVIDERS="$2"
+      shift 2
+      ;;
+    --no-discover)
+      DISCOVER=0
+      shift
+      ;;
+    --quiet)
+      LOG_ACTIVITY=0
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *:*)
+      ADDR="$1"
+      shift
+      ;;
+    *)
+      echo "universal: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$ADDR" ]; then
+  if [ "$ALLOW_NON_LOOPBACK" = "1" ]; then
+    HOST="0.0.0.0"
+  else
+    HOST="127.0.0.1"
+  fi
+  ADDR="${HOST}:${PORT}"
+else
+  case "$ADDR" in
+    127.0.0.1:*|localhost:*|"[::1]":*)
+      ;;
+    *)
+      ALLOW_NON_LOOPBACK=1
+      ;;
+  esac
+fi
+
+if [ ! -x "$EVR_BIN" ]; then
+  echo "universal: missing executable EVR server at $EVR_BIN" >&2
+  exit 1
+fi
+
+if [ "$DISCOVER" = "1" ] && [ -n "$PY" ] && [ -f "$EVR_ROOT/server/adapters/discover_providers.py" ]; then
+  "$PY" "$EVR_ROOT/server/adapters/discover_providers.py" --providers-file "$PROVIDERS" --python "$PY" >/dev/null
+fi
+
+export EVR_MODEL_PATH="$EVR_MODEL"
+export EVR_PROVIDERS_FILE="$PROVIDERS"
+export EVR_DEFAULT_MODEL="$DEFAULT_MODEL"
+export EVR_RESIDENCY_BUDGET_MB="$BUDGET_MB"
+export EVR_WORKSPACE_ROOT="${EVR_WORKSPACE_ROOT:-$PROJECTS_ROOT}"
+export EVR_ALLOW_NON_LOOPBACK="$ALLOW_NON_LOOPBACK"
+export EVR_LOG_ACTIVITY="$LOG_ACTIVITY"
+
+echo "EVR Universal Server starting"
+echo "  Serving:   http://$ADDR"
+echo "  Default:   $EVR_DEFAULT_MODEL"
+echo "  Native:    $EVR_MODEL_PATH"
+echo "  Providers: $EVR_PROVIDERS_FILE"
+echo "  Activity:  $([ "$LOG_ACTIVITY" = "1" ] && echo "ON (live terminal logs)" || echo "OFF")"
+
+exec "$EVR_BIN" -addr "$ADDR"

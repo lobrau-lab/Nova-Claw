@@ -131,3 +131,48 @@ def recommend_best_model(
         "tuning": tuning,
         "servers": srv_list,
     }
+
+
+def choose_universal_model(evr_url: Optional[str] = None) -> Optional[str]:
+    """List models from the EVR Universal Server and let the user pick one interactively."""
+    prev_url = config.OMLX_URL
+    if evr_url:
+        config.OMLX_URL = evr_url.rstrip("/")
+    try:
+        models = list_omlx_models()
+    finally:
+        config.OMLX_URL = prev_url
+
+    if not models:
+        print(f"No models found at EVR Universal Server ({(evr_url or prev_url).rstrip('/')}).")
+        return None
+
+    preferred = os.getenv("NOVA_MODEL") or config.DEFAULT_MODEL or "evr/auto"
+    ids = [m["id"] for m in models]
+    default_id = preferred if preferred in ids else ("evr/auto" if "evr/auto" in ids else ids[0])
+
+    if not os.isatty(0) or len(models) == 1:
+        return default_id
+
+    print(f"\nEVR Universal Server models ({(evr_url or prev_url).rstrip('/')}):")
+    for idx, entry in enumerate(models, 1):
+        mid = entry["id"]
+        mark = "*" if mid == default_id else " "
+        print(f"  {mark} [{idx}] {mid} [{entry.get('owned_by', 'server')}]")
+
+    try:
+        choice = input(f"Select model [1-{len(models)} or id, Enter for {default_id}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+    if not choice:
+        return default_id
+    if choice.isdigit():
+        idx = int(choice) - 1
+        if 0 <= idx < len(models):
+            return models[idx]["id"]
+    if choice in ids:
+        return choice
+    print(f"Unknown model selection '{choice}', using {default_id}.")
+    return default_id
