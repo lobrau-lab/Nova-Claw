@@ -166,11 +166,7 @@ def recommend_best_model(
         "swap_used_mb": round(float(hw.get("swap_used_mb", 0.0)), 1),
     }
 
-    priority = (
-        ["gemma4", "gemma3", "qwen3.5", "qwen2.5", "gpt-oss", "deepseek"]
-        if prefer_official_google
-        else ["qwen3.5", "gemma4", "qwen2.5", "gemma3", "gpt-oss", "deepseek"]
-    )
+    priority = ["evr-auto", "evr-chat", "evr-code"]
 
     chosen_key: Optional[str] = None
     chosen_backend: Optional[str] = None
@@ -178,7 +174,7 @@ def recommend_best_model(
         entry = config.MODEL_CATALOG.get(key)
         if not entry:
             continue
-        backend = entry.get("backend", "embedded")
+        backend = entry.get("backend", "omlx")
         if not srv_map.get(backend, {}).get("available"):
             continue
         needed = int(entry.get("required_memory_mb", 0)) + config.RESERVE_RAM_MB
@@ -191,12 +187,9 @@ def recommend_best_model(
         if srv_map.get("omlx", {}).get("available") and srv_map["omlx"].get("models"):
             chosen_key = srv_map["omlx"]["models"][0]
             chosen_backend = "omlx"
-        elif srv_map.get("ollama", {}).get("available") and srv_map["ollama"].get("models"):
-            chosen_key = srv_map["ollama"]["models"][0]
-            chosen_backend = "ollama"
         else:
-            chosen_key = "gemma4" if prefer_official_google else "qwen3.5"
-            chosen_backend = "embedded"
+            chosen_key = "evr-auto"
+            chosen_backend = "omlx"
 
     resolved = resolve_model_choice(chosen_key)
     tuning = apply_fastest_accurate_tuning(resolved["repo_id"], persist=False)

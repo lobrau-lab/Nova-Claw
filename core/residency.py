@@ -54,6 +54,11 @@ class ModelResidencyManager:
     ):
         self.model_name = model_name or os.getenv("NOVA_MODEL", config.DEFAULT_MODEL)
         self.backend = config.MODEL_BACKEND
+        if self.backend != "omlx":
+            self._last_load_error = (
+                f"unsupported inference backend '{self.backend}'; "
+                "Nova-Claw requires EVR Universe at http://127.0.0.1:8080"
+            )
         self._last_load_error: Optional[str] = None
         # Embedded weights load on the first real inference, not when tools are inspected.
         if self.backend != "embedded":
@@ -189,39 +194,9 @@ class ModelResidencyManager:
         """
         Executes native MLX inference with tool schema formatting and parsing.
         """
-        if self.backend == "omlx":
-            return self._chat_omlx(messages, tools, max_tokens, temperature)
-        if self.backend == "embedded":
-            try:
-                return self._chat_embedded(messages, tools, max_tokens, temperature)
-            except RuntimeError as exc:
-                omlx_model = self._probe_omlx_model()
-                if omlx_model:
-                    prev_model = self.model_name
-                    try:
-                        self.model_name = omlx_model
-                        return self._chat_omlx(messages, tools, max_tokens, temperature)
-                    finally:
-                        self.model_name = prev_model
-                probe_err = getattr(self, "_last_omlx_probe_error", None)
-                if probe_err:
-                    raise RuntimeError(f"{exc}; {probe_err}") from exc
-                raise
-
-        if not self._ensure_loaded() or ModelResidencyManager._model is None or ModelResidencyManager._tokenizer is None:
-            omlx_model = self._probe_omlx_model()
-            if omlx_model:
-                prev_model = self.model_name
-                try:
-                    self.model_name = omlx_model
-                    return self._chat_omlx(messages, tools, max_tokens, temperature)
-                finally:
-                    self.model_name = prev_model
-            detail = getattr(self, "_last_load_error", None) or f"MLX backend is unavailable for '{self.model_name}'"
-            probe_err = getattr(self, "_last_omlx_probe_error", None)
-            if probe_err:
-                detail = f"{detail}; {probe_err}"
-            raise RuntimeError(detail)
+        if self.backend != "omlx":
+            raise RuntimeError(self._last_load_error or "Nova-Claw requires EVR Universe")
+        return self._chat_omlx(messages, tools, max_tokens, temperature)
 
         from mlx_lm import generate
 
@@ -357,7 +332,7 @@ class ModelResidencyManager:
 
     @staticmethod
     def _resolve_omlx_api_key() -> str:
-        """Resolve oMLX/evrd API key with OMLX_API_KEY env var taking precedence over config."""
+        """Resolve the EVR Universe API key without exposing it to prompts or logs."""
         key = os.getenv("OMLX_API_KEY") or getattr(config, "OMLX_API_KEY", "") or ""
         if key:
             return key
@@ -378,7 +353,7 @@ class ModelResidencyManager:
         return cleaned
 
     def _probe_omlx_status(self) -> Dict[str, Any]:
-        """Probe local oMLX server and classify availability, auth, endpoint, timeout, or protocol state."""
+        """Probe EVR Universe and classify availability, auth, endpoint, timeout, or protocol state."""
         api_key = self._resolve_omlx_api_key()
         try:
             req = urllib.request.Request(
@@ -395,14 +370,14 @@ class ModelResidencyManager:
                 return {
                     "status": "protocol_error",
                     "model": None,
-                    "detail": "oMLX returned an invalid /v1/models response",
+                    "detail": "EVR Universe returned an invalid /v1/models response",
                 }
             models = [m.get("id") for m in payload.get("data", []) if isinstance(m, dict) and m.get("id")]
             if not models:
                 return {
                     "status": "protocol_error",
                     "model": None,
-                    "detail": "oMLX returned no loaded models at /v1/models",
+                    "detail": "EVR Universe returned no models at /v1/models",
                 }
             non_chat_tokens = ("embed", "bge-", "e5-", "minilm", "rerank", "whisper", "kokoro", "tts", "flux", "sdxl", "diffusion")
             chat_models = [
@@ -413,7 +388,7 @@ class ModelResidencyManager:
                 return {
                     "status": "protocol_error",
                     "model": None,
-                    "detail": "oMLX advertised only non-chat models at /v1/models",
+                    "detail": "EVR Universe advertised only non-chat models at /v1/models",
                 }
             preferred = [self.model_name]
             for entry in getattr(config, "MODEL_CATALOG", {}).values():
@@ -428,26 +403,26 @@ class ModelResidencyManager:
                     "status": "auth_error",
                     "http_status": exc.code,
                     "model": None,
-                    "detail": f"oMLX authentication failed (HTTP {exc.code}): check OMLX_API_KEY or ~/.omlx/settings.json",
+                    "detail": f"EVR Universe authentication failed (HTTP {exc.code}): check ~/.evr/auth_token",
                 }
             if exc.code == 404:
                 return {
                     "status": "endpoint_error",
                     "http_status": exc.code,
                     "model": None,
-                    "detail": f"oMLX endpoint/API compatibility error (HTTP {exc.code}) at {config.OMLX_URL}/v1/models",
+                    "detail": f"EVR Universe endpoint/API compatibility error (HTTP {exc.code}) at {config.OMLX_URL}/v1/models",
                 }
             return {
                 "status": "endpoint_error",
                 "http_status": exc.code,
                 "model": None,
-                "detail": f"oMLX HTTP error ({exc.code}) at {config.OMLX_URL}/v1/models",
+                "detail": f"EVR Universe HTTP error ({exc.code}) at {config.OMLX_URL}/v1/models",
             }
         except TimeoutError:
             return {
                 "status": "timeout",
                 "model": None,
-                "detail": f"oMLX server unresponsive (timed out) at {config.OMLX_URL}",
+                "detail": f"EVR Universe unresponsive (timed out) at {config.OMLX_URL}",
             }
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
@@ -459,7 +434,7 @@ class ModelResidencyManager:
             return {
                 "status": "unavailable",
                 "model": None,
-                "detail": f"oMLX server unavailable at {config.OMLX_URL}",
+                "detail": f"EVR Universe unavailable at {config.OMLX_URL}",
             }
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             return {
@@ -591,25 +566,31 @@ class ModelResidencyManager:
             detail = self._sanitize_omlx_detail(raw_detail, api_key)
             if exc.code in (401, 403):
                 raise RuntimeError(
-                    f"oMLX authentication failed (HTTP {exc.code}): check OMLX_API_KEY or ~/.omlx/settings.json"
+                    f"EVR Universe authentication failed (HTTP {exc.code}): check ~/.evr/auth_token"
                 ) from exc
             if exc.code == 404:
                 raise RuntimeError(
-                    f"oMLX endpoint/API compatibility error (HTTP 404, model='{self.model_name}') at {config.OMLX_URL}/v1/chat/completions: {detail}"
+                    f"EVR Universe endpoint/API compatibility error (HTTP 404, model='{self.model_name}') at {config.OMLX_URL}/v1/chat/completions: {detail}"
                 ) from exc
-            raise RuntimeError(f"oMLX request failed ({exc.code}, model='{self.model_name}'): {detail}") from exc
+            raise RuntimeError(f"EVR Universe request failed ({exc.code}, model='{self.model_name}'): {detail}") from exc
         except TimeoutError as exc:
-            raise RuntimeError(f"oMLX server unresponsive (timed out) at {config.OMLX_URL}") from exc
+            raise RuntimeError(f"EVR Universe request timed out at {config.OMLX_URL}; cold model loads may still be active") from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise RuntimeError(f"oMLX server unresponsive (timed out) at {config.OMLX_URL}") from exc
+                raise RuntimeError(f"EVR Universe request timed out at {config.OMLX_URL}; cold model loads may still be active") from exc
             reason = self._sanitize_omlx_detail(str(exc.reason), api_key)
-            raise RuntimeError(f"oMLX is unavailable at {config.OMLX_URL}: {reason}") from exc
+            raise RuntimeError(f"EVR Universe is unavailable at {config.OMLX_URL}: {reason}") from exc
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-            raise RuntimeError(f"oMLX returned an invalid response: {exc}") from exc
+            raise RuntimeError(f"EVR Universe returned an invalid response: {exc}") from exc
 
-        choice = (result.get("choices") or [{}])[0]
+        if not isinstance(result, dict) or not isinstance(result.get("choices"), list) or not result["choices"]:
+            raise RuntimeError("EVR Universe returned a malformed chat response: no choices")
+        choice = result["choices"][0]
+        if not isinstance(choice, dict):
+            raise RuntimeError("EVR Universe returned a malformed chat response: invalid choice")
         message = choice.get("message") or {}
+        if not isinstance(message, dict):
+            raise RuntimeError("EVR Universe returned a malformed chat response: invalid message")
         tool_calls = []
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
@@ -634,6 +615,10 @@ class ModelResidencyManager:
             if extracted:
                 tool_calls = extracted
                 content = ""
+        if not tool_calls and not content:
+            raise RuntimeError(
+                f"EVR Universe returned an empty assistant message for model '{self.model_name}'"
+            )
 
         usage = result.get("usage") or {}
         return {

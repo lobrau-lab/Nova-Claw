@@ -451,7 +451,7 @@ def cmd_jobs(status=None, limit=50):
 
 def _add_shared_runtime_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", type=str, default=None, help="Select/override model (gemma, qwen, deepseek, gpt-oss / get-oss, or HF repo)")
-    parser.add_argument("--backend", type=str, choices=("embedded", "mlx", "omlx", "ollama"), default=None, help="Override model backend")
+    parser.add_argument("--backend", type=str, choices=("omlx",), default=None, help="Use the EVR Universe backend")
     parser.add_argument("--whisper-model", type=str, default=None, help="Open-source Whisper model (e.g. base.en, small.en, large-v3-turbo)")
     parser.add_argument("--whisper-backend", type=str, default=None, help="Whisper engine (auto, mlx_whisper, openai_whisper, faster_whisper, whisper_cpp)")
     parser.add_argument("--voice-clone-model", type=str, default=None, help="Zero-shot voice clone TTS model (e.g. mlx-community/F5-TTS, chatterbox, xtts_v2)")

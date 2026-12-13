@@ -303,7 +303,7 @@ def _local_omlx_api_key() -> str:
     except (OSError, ValueError, TypeError):
         return ""
 
-VALID_MODEL_BACKENDS = frozenset({"embedded", "mlx", "omlx", "ollama"})
+VALID_MODEL_BACKENDS = frozenset({"omlx"})
 
 
 def load_persisted_model_state() -> Dict[str, Any]:
@@ -316,7 +316,7 @@ def load_persisted_model_state() -> Dict[str, Any]:
     return {}
 
 # Model & Neural Runtime
-MODEL_BACKEND = os.getenv("NOVA_MODEL_BACKEND", "embedded").lower()
+MODEL_BACKEND = os.getenv("NOVA_MODEL_BACKEND", "omlx").lower()
 OMLX_URL = os.getenv("OMLX_URL", "http://127.0.0.1:8080").rstrip("/")
 OMLX_API_KEY = os.getenv("OMLX_API_KEY") or _local_omlx_api_key()
 ENABLE_OFFLINE_FALLBACK = os.getenv("NOVA_ENABLE_OFFLINE_FALLBACK", "0") == "1"
@@ -326,8 +326,8 @@ AUTO_TUNE_ENABLED = os.getenv("NOVA_AUTO_TUNE", "1") == "1"
 MODEL_ROUTING_MODE = os.getenv("NOVA_MODEL_ROUTING", "auto").lower()
 
 EMBEDDED_MODEL = os.getenv("NOVA_MODEL", "mlx-community/Qwen3.5-35B-A3B-4bit")
-OMLX_MODEL = os.getenv("NOVA_OMLX_MODEL", "gemma-4-E4B-it-ultra-uncensored-heretic-MLX-4bit-mixed_4_6")
-DEFAULT_MODEL = EMBEDDED_MODEL if MODEL_BACKEND == "embedded" else OMLX_MODEL
+OMLX_MODEL = os.getenv("NOVA_OMLX_MODEL", "evr/auto")
+DEFAULT_MODEL = OMLX_MODEL
 MLX_MODEL_PATH = os.getenv("NOVA_MLX_MODEL", EMBEDDED_MODEL)
 
 _saved_model_state = load_persisted_model_state()

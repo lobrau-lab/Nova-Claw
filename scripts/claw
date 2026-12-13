@@ -29,10 +29,12 @@ fi
 start_evr_universal() {
   DISCOVER="$EVR_ROOT/server/adapters/discover_providers.py"
   PROVIDERS="$EVR_ROOT/providers.json"
-  EVR_BIN="$EVR_ROOT/server/server"
+  EVR_BIN="${EVR_BIN:-$EVR_ROOT/server/server}"
+  EVR_MODEL="${EVR_MODEL_PATH:-$PROJECTS_ROOT/models/evr-model-b-code.evrbin}"
+  EVR_BUDGET="${EVR_RESIDENCY_BUDGET_MB:-24576}"
 
   if [ -f "$DISCOVER" ]; then
-    "$PY" "$DISCOVER" --providers-file "$PROVIDERS" --python "$PY" >/dev/null 2>&1 || true
+    "$PY" "$DISCOVER" --providers-file "$PROVIDERS" --python "$PY" >/dev/null
   fi
 
   if [ -x "$EVR_BIN" ]; then
@@ -42,10 +44,17 @@ start_evr_universal() {
     fi
     if ! curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
       mkdir -p "$HOME/.evr"
-      EVR_PROVIDERS_FILE="$PROVIDERS" EVR_WORKSPACE_ROOT="$PROJECTS_ROOT" \
+      EVR_MODEL_PATH="$EVR_MODEL" \
+        EVR_PROVIDERS_FILE="$PROVIDERS" \
+        EVR_DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr/auto}" \
+        EVR_RESIDENCY_BUDGET_MB="$EVR_BUDGET" \
+        EVR_WORKSPACE_ROOT="$PROJECTS_ROOT" \
         nohup "$EVR_BIN" >>"$HOME/.evr/evrd.log" 2>&1 </dev/null &
       i=0
       while [ "$i" -lt 25 ]; do
+        if [ -f "$HOME/.evr/auth_token" ]; then
+          TOKEN="$(tr -d '\r\n' < "$HOME/.evr/auth_token")"
+        fi
         if curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
           break
         fi
@@ -53,15 +62,25 @@ start_evr_universal() {
         i=$((i + 1))
       done
     fi
+    if ! curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
+      echo "Nova-Claw: EVR Universal Server did not become ready at $EVR_URL." >&2
+      echo "Check $HOME/.evr/evrd.log and ensure $EVR_BIN was built with -tags evr." >&2
+      return 1
+    fi
     export OMLX_URL="$EVR_URL"
     if [ -n "$TOKEN" ]; then
       export OMLX_API_KEY="$TOKEN"
     fi
+  else
+    echo "Nova-Claw: missing executable EVR server: $EVR_BIN" >&2
+    return 1
   fi
 }
 
 if [ "$#" -eq 0 ]; then
   start_evr_universal
+  export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
+  export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
   export NOVA_IGNORE_MODEL_STATE=1
   exec "$PY" "$NOVA_HOME/nova.py" pick-launch repl
 fi
@@ -79,11 +98,15 @@ case "$1" in
     MODE="$1"
     shift
     start_evr_universal
+    export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
     export NOVA_IGNORE_MODEL_STATE=1
     exec "$PY" "$NOVA_HOME/nova.py" pick-launch "$MODE" "$@"
     ;;
   ask)
     start_evr_universal
+    export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
     exec "$PY" "$NOVA_HOME/nova.py" "$@"
     ;;
   status|clean|doctor|live|train|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|continue|discard-task|onboard|obsidian|outbox|config|tools|mcp|self-check|minutes|pick-launch|--help|-h|--api-version)
