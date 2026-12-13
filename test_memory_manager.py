@@ -26,7 +26,7 @@ class MemoryManagerTests(unittest.TestCase):
                 short_term_path=Path(tmp) / "short_term.json",
             )
             history = [{"role": "user", "content": str(i)} for i in range(10)]
-            remaining = manager.rollover_if_needed(history, prompt_tokens=16000)
+            remaining = manager.rollover_if_needed(history, prompt_tokens=27000)
             self.assertEqual(len(remaining), 6)
             self.assertIn("0", Path(tmp, "memory.md").read_text())
             self.assertNotIn("0", " ".join(item["content"] for item in remaining))

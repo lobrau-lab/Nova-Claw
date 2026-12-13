@@ -10,7 +10,7 @@ import os
 import json
 import shlex
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 # System Directories
 APP_DIR = Path.home() / ".deepclaw"
@@ -113,6 +113,21 @@ KV_CACHE_SLOTS = int(os.getenv("NOVA_KV_SLOTS", "8"))
 KV_CACHE_MAX_BYTES = int(MAX_SAFE_RAM_MB * (0.25 * STRICTNESS_FACTOR) * 1024 * 1024)
 
 # Curated Model Catalog for Choice, Download & Auto-Tuning
+def _evr_max_tokens(default: int, *, floor: int = 1, ceiling: Optional[int] = None) -> int:
+    """Per-model EVR generation budget. NOVA_EVR_MAX_TOKENS overrides all non-router models."""
+    raw = os.getenv("NOVA_EVR_MAX_TOKENS")
+    value = default
+    if raw not in (None, ""):
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"NOVA_EVR_MAX_TOKENS must be an integer, got {raw!r}") from None
+    value = max(floor, value)
+    if ceiling is not None:
+        value = min(ceiling, value)
+    return value
+
+
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
     "evr-code": {
         "family": "evr",
@@ -123,7 +138,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.2,
         "top_p": 0.95,
-        "max_tokens": int(os.getenv("NOVA_EVR_MAX_TOKENS", "32")),
+        "max_tokens": _evr_max_tokens(2048),
         "max_context_tokens": 32768,
         "kv_slots": 8,
         "enable_thinking": False,
@@ -140,7 +155,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.7,
         "top_p": 0.95,
-        "max_tokens": int(os.getenv("NOVA_EVR_MAX_TOKENS", "32")),
+        "max_tokens": _evr_max_tokens(512),
         "max_context_tokens": 32768,
         "kv_slots": 8,
         "enable_thinking": False,
@@ -157,7 +172,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.4,
         "top_p": 0.95,
-        "max_tokens": int(os.getenv("NOVA_EVR_MAX_TOKENS", "32")),
+        "max_tokens": _evr_max_tokens(32, floor=8, ceiling=32),
         "max_context_tokens": 32768,
         "kv_slots": 8,
         "enable_thinking": False,
@@ -295,7 +310,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
 }
 
 def _local_omlx_api_key() -> str:
-    """Reuse the local oMLX key without placing credentials in source or logs."""
+    """Reuse a legacy local oMLX key only as a last-resort compatibility source."""
     settings_path = Path.home() / ".omlx" / "settings.json"
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -304,6 +319,26 @@ def _local_omlx_api_key() -> str:
         return ""
 
 VALID_MODEL_BACKENDS = frozenset({"omlx"})
+DEFAULT_EVR_MODEL = "evr/auto"
+
+
+def normalize_backend(value: Optional[str] = None) -> str:
+    """Return the only supported runtime backend ('omlx') or raise an explicit error."""
+    candidate = (value if value is not None else os.getenv("NOVA_MODEL_BACKEND", "omlx")) or "omlx"
+    candidate = str(candidate).strip().lower()
+    if candidate not in VALID_MODEL_BACKENDS:
+        raise ValueError(
+            f"Unsupported inference backend '{candidate}': Nova-Claw is EVR-native and only 'omlx' "
+            f"(EVR Universe at {os.getenv('OMLX_URL', 'http://127.0.0.1:8080')}) is available. "
+            "Embedded/MLX/Ollama backends were archived at tag archive/embedded-backends."
+        )
+    return candidate
+
+
+def is_evr_model_id(model_name: Optional[str]) -> bool:
+    """True when a persisted model id belongs to the EVR Universe namespace."""
+    low = str(model_name or "").strip().lower()
+    return low.startswith("evr/") or low.startswith("evr:")
 
 
 def load_persisted_model_state() -> Dict[str, Any]:
@@ -316,7 +351,7 @@ def load_persisted_model_state() -> Dict[str, Any]:
     return {}
 
 # Model & Neural Runtime
-MODEL_BACKEND = os.getenv("NOVA_MODEL_BACKEND", "omlx").lower()
+MODEL_BACKEND = normalize_backend(os.getenv("NOVA_MODEL_BACKEND"))
 OMLX_URL = os.getenv("OMLX_URL", "http://127.0.0.1:8080").rstrip("/")
 OMLX_API_KEY = os.getenv("OMLX_API_KEY") or _local_omlx_api_key()
 ENABLE_OFFLINE_FALLBACK = os.getenv("NOVA_ENABLE_OFFLINE_FALLBACK", "0") == "1"
@@ -325,24 +360,28 @@ ENABLE_DYNAMIC_SKILLS = os.getenv("NOVA_ENABLE_DYNAMIC_SKILLS", "0") == "1"
 AUTO_TUNE_ENABLED = os.getenv("NOVA_AUTO_TUNE", "1") == "1"
 MODEL_ROUTING_MODE = os.getenv("NOVA_MODEL_ROUTING", "auto").lower()
 
-EMBEDDED_MODEL = os.getenv("NOVA_MODEL", "mlx-community/Qwen3.5-35B-A3B-4bit")
-OMLX_MODEL = os.getenv("NOVA_OMLX_MODEL", "evr/auto")
-DEFAULT_MODEL = OMLX_MODEL
-MLX_MODEL_PATH = os.getenv("NOVA_MLX_MODEL", EMBEDDED_MODEL)
 
-_saved_model_state = load_persisted_model_state()
-_saved_model_name = _saved_model_state.get("model_name")
-if (
-    isinstance(_saved_model_name, str)
-    and _saved_model_name.strip()
-    and not os.getenv("NOVA_IGNORE_MODEL_STATE")
-):
-    DEFAULT_MODEL = _saved_model_name.strip()
-    EMBEDDED_MODEL = DEFAULT_MODEL
-    MLX_MODEL_PATH = DEFAULT_MODEL
-    _saved_backend = str(_saved_model_state.get("backend", "")).lower()
-    if _saved_backend in VALID_MODEL_BACKENDS:
-        MODEL_BACKEND = _saved_backend
+def _resolve_default_model() -> str:
+    """Precedence: NOVA_OMLX_MODEL > NOVA_MODEL > valid persisted EVR state > evr/auto."""
+    explicit = os.getenv("NOVA_OMLX_MODEL") or os.getenv("NOVA_MODEL")
+    if explicit and explicit.strip():
+        return explicit.strip()
+    if os.getenv("NOVA_IGNORE_MODEL_STATE") == "1":
+        return DEFAULT_EVR_MODEL
+    saved = load_persisted_model_state()
+    saved_model = str(saved.get("model_name", "")).strip()
+    saved_backend = str(saved.get("backend", "")).lower()
+    # An invalid/archived persisted backend must not override the active EVR model.
+    if saved_model and saved_backend in VALID_MODEL_BACKENDS and is_evr_model_id(saved_model):
+        return saved_model
+    return DEFAULT_EVR_MODEL
+
+
+DEFAULT_MODEL = _resolve_default_model()
+OMLX_MODEL = DEFAULT_MODEL
+# Legacy aliases kept so third-party callers do not break; both now point at the EVR model.
+EMBEDDED_MODEL = DEFAULT_MODEL
+MLX_MODEL_PATH = DEFAULT_MODEL
 
 # Retained for callers that still use the legacy Ollama configuration name.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")

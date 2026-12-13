@@ -298,11 +298,16 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             "  /solo-level                                     Run self-analysis & write report\n"
             "  /update                                         Apply queued fixes from solo-level report\n"
             "  /github [commit message]                        Test-gate & push updates to origin main\n"
+            "  /license                                        Show optional commercial license status\n"
             "  /status                                         Show RAM, model, lease & job status\n"
             "  /jobs                                           List recent governor jobs\n"
             "  /clear, /new                                    Clear conversation history\n"
             "  /exit                                           Quit HUD"
         )
+    if stripped == "/license":
+        from core.licensing import verify_license
+        lic = verify_license()
+        return False, lic["display"]
     if stripped in ("/clear", "/new"):
         agent.reset_history()
         try:
@@ -316,13 +321,16 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
         health = live["health"]
         sup = live.get("supervisor")
         lease_line = f"Supervisor: {sup.get('mode', '?')} / Lease={sup.get('state', '?')}" if isinstance(sup, dict) else "Supervisor: standalone"
+        from core.licensing import verify_license
+        lic = verify_license()
         return False, (
             f"RAM: {metrics['used_ram_mb']:.0f}/{metrics['total_ram_mb']:.0f} MB "
             f"(Swap: {metrics.get('swap_used_mb', 0.0):.0f} MB, Disk Free: {health['disk_free_gb']} GB)\n"
             f"Model: {getattr(agent.residency, 'model_name', config.DEFAULT_MODEL)} "
             f"({getattr(agent.residency, 'backend', config.MODEL_BACKEND)})\n"
             f"{lease_line} | Active jobs: {live['active_jobs']} | "
-            f"Static Router saved: {agent.static_router.tokens_saved_total} tok"
+            f"Static Router saved: {agent.static_router.tokens_saved_total} tok\n"
+            f"{lic['display']}"
         )
     if stripped == "/note" or stripped.startswith("/note "):
         note_body = stripped.partition(" ")[2].strip()
@@ -375,8 +383,10 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             return False, f"Auto-selected (fastest accurate): {tuned['model_name']} [{tuned.get('backend')}]"
         if arg.startswith("backend "):
             new_backend = arg.partition(" ")[2].strip().lower()
-            if new_backend not in ("embedded", "omlx", "mlx", "ollama"):
-                return False, "Usage: /model backend <embedded|omlx|mlx|ollama>"
+            try:
+                new_backend = config.normalize_backend(new_backend)
+            except ValueError as exc:
+                return False, str(exc)
             from core.model_manager import select_and_tune_model
             cur_model = getattr(agent.residency, "model_name", config.DEFAULT_MODEL)
             tuned = select_and_tune_model(cur_model, backend=new_backend)

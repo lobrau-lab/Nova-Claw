@@ -3,8 +3,8 @@
 core/onboard.py — Interactive & scriptable `claw onboard` setup wizard.
 
 Configures:
-- Inference server/backend (embedded, omlx, mlx, ollama)
-- Recommended "fastest accurate" base model (with optional official Google/Kaggle Gemma preference)
+- EVR Universe inference server (the only supported backend)
+- Recommended EVR model that the live server actually advertises
 - Global tool privileges (web_search, file_read, file_write, file_edit, shell_exec)
 - Assigned workspaces & per-workspace permissions vs. global permissions
 - Obsidian vault paths & initial 2nd-brain FTS5 sync
@@ -54,14 +54,23 @@ def apply_onboard_defaults(
 
     data = load_onboard_config(onboard_path)
     if os.getenv("NOVA_IGNORE_MODEL_STATE") != "1":
-        if data.get("backend") and not os.getenv("NOVA_MODEL_BACKEND"):
-            config.MODEL_BACKEND = str(data["backend"]).lower()
-        if data.get("model") and not os.getenv("NOVA_MODEL") and not (
-            config.MODEL_BACKEND == "omlx" and os.getenv("NOVA_OMLX_MODEL")
-        ):
-            config.DEFAULT_MODEL = str(data["model"])
-            config.EMBEDDED_MODEL = str(data["model"])
-            config.MLX_MODEL_PATH = str(data["model"])
+        stored_backend = data.get("backend")
+        backend_ok = True
+        if stored_backend:
+            try:
+                config.normalize_backend(stored_backend)
+            except ValueError:
+                backend_ok = False
+        if backend_ok:
+            if stored_backend and not os.getenv("NOVA_MODEL_BACKEND"):
+                config.MODEL_BACKEND = config.normalize_backend(stored_backend)
+            explicit_model = os.getenv("NOVA_OMLX_MODEL") or os.getenv("NOVA_MODEL")
+            stored_model = str(data.get("model") or "").strip()
+            if stored_model and not explicit_model and config.is_evr_model_id(stored_model):
+                config.DEFAULT_MODEL = stored_model
+                config.EMBEDDED_MODEL = stored_model
+                config.MLX_MODEL_PATH = stored_model
+                config.OMLX_MODEL = stored_model
     if isinstance(data.get("obsidian_vaults"), list):
         resolved_vaults = [Path(v).expanduser().resolve() for v in data["obsidian_vaults"] if str(v).strip()]
         config.OBSIDIAN_VAULTS = resolved_vaults
@@ -86,7 +95,6 @@ def run_onboard(
     *,
     interactive: bool = True,
     apply_defaults: bool = False,
-    prefer_google: bool = False,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], Any] = print,
     onboard_path: Optional[Path] = None,
@@ -94,7 +102,7 @@ def run_onboard(
 ) -> Dict[str, Any]:
     """Run the `claw onboard` setup flow and persist defaults."""
     servers = discover_inference_servers()
-    rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=prefer_google, servers=servers)
+    rec = recommend_best_model(goal="fastest_accurate", servers=servers)
     vaults = discover_obsidian_vaults()
     perms = PermissionStore(permissions_path)
 
@@ -112,11 +120,11 @@ def run_onboard(
         backend_ans = (
             input_fn(f"Inference server/backend [{rec['recommended_backend']}]: ") or ""
         ).strip().lower()
-        chosen_backend = backend_ans or str(rec["recommended_backend"])
-
-        use_google = _ask_bool("Prefer official Google/Gemma base model when available?", prefer_google, input_fn, output_fn)
-        if use_google != prefer_google:
-            rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=use_google, servers=servers)
+        try:
+            chosen_backend = config.normalize_backend(backend_ans or rec["recommended_backend"])
+        except ValueError as exc:
+            output_fn(f"  {exc}")
+            chosen_backend = config.normalize_backend(rec["recommended_backend"])
 
         model_ans = (input_fn(f"Default model [{rec['recommended_model']}]: ") or "").strip()
         chosen_model = model_ans or str(rec["recommended_model"])
@@ -227,11 +235,11 @@ def show_all_config() -> Dict[str, Any]:
     }
 
 
-def reset_all_config(*, prefer_google: bool = False) -> Dict[str, Any]:
+def reset_all_config() -> Dict[str, Any]:
     """Reset all persisted config files (onboard, permissions, model_state) to recommended defaults."""
     for p in (config.ONBOARD_CONFIG_PATH, config.PERMISSIONS_PATH, config.MODEL_STATE_PATH):
         try:
             Path(p).expanduser().unlink(missing_ok=True)
         except Exception:
             pass
-    return run_onboard(interactive=False, apply_defaults=True, prefer_google=prefer_google)
+    return run_onboard(interactive=False, apply_defaults=True)

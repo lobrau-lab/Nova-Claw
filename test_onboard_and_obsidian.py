@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,7 +12,6 @@ import config
 from core.index_store import IndexStore
 from core.model_discovery import (
     apply_fastest_accurate_tuning,
-    download_official_google_model,
     recommend_best_model,
 )
 from core.onboard import apply_onboard_defaults, run_onboard
@@ -54,45 +52,31 @@ class OnboardPermissionsAndObsidianTests(unittest.TestCase):
                 self.assertTrue(ok_ws_write)
                 self.assertFalse(ok_ws_shell)
 
-    def test_recommend_best_model_prefers_google_when_requested_and_applies_fastest_accurate(self):
+    def test_recommend_best_model_uses_only_advertised_evr_models_and_applies_tuning(self):
         servers = [
-            {"backend": "embedded", "available": True, "status": "available", "models": []},
-            {"backend": "omlx", "available": False, "status": "unavailable", "models": []},
-            {"backend": "mlx", "available": False, "status": "missing_package", "models": []},
-            {"backend": "ollama", "available": False, "status": "unavailable", "models": []},
+            {"backend": "omlx", "available": True, "status": "available", "models": ["evr/auto", "evr/evr-model-a-chat"]},
         ]
         rec = recommend_best_model(
             goal="fastest_accurate",
-            prefer_official_google=True,
-            metrics={"avail_ram_mb": 15000.0, "total_ram_mb": 32768.0, "swap_used_mb": 0.0},
+            metrics={"avail_ram_mb": 20000.0, "total_ram_mb": 32768.0, "swap_used_mb": 0.0},
             servers=servers,
         )
-        self.assertEqual(rec["recommended_key"], "gemma4")
-        self.assertEqual(rec["recommended_backend"], "embedded")
-        self.assertLessEqual(rec["tuning"]["temperature"], 0.20)
+        self.assertEqual(rec["recommended_key"], "evr-auto")
+        self.assertEqual(rec["recommended_model"], "evr/auto")
+        self.assertEqual(rec["recommended_backend"], "omlx")
+        self.assertTrue(rec["recommended_verified"])
         self.assertEqual(rec["tuning"]["goal"], "fastest_accurate")
-        self.assertEqual(rec["official_sources"]["hf_repo"], "google/gemma-4-E4B-it")
 
-    def test_download_official_google_model_falls_back_to_kaggle_when_hf_gated(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-            tmp_path = Path(tmp)
-            fake_hf = types.ModuleType("huggingface_hub")
-            def _fail_hf(**_kwargs):
-                raise RuntimeError("401 Gated repo")
-            fake_hf.snapshot_download = _fail_hf
-
-            fake_kaggle = types.ModuleType("kagglehub")
-            kaggle_dest = tmp_path / "kaggle-gemma4"
-            kaggle_dest.mkdir()
-            fake_kaggle.model_download = lambda handle: str(kaggle_dest)
-
-            with patch.object(config, "MODEL_STATE_PATH", tmp_path / "model_state.json"), \
-                 patch.dict(sys.modules, {"huggingface_hub": fake_hf, "kagglehub": fake_kaggle}):
-                res = download_official_google_model("gemma4", target_dir=tmp_path)
-
-        self.assertEqual(res["status"], "DOWNLOADED")
-        self.assertEqual(res["source"], "kaggle:google")
-        self.assertEqual(res["local_path"], str(kaggle_dest))
+    def test_recommend_best_model_never_invents_an_unadvertised_model(self):
+        servers = [
+            {"backend": "omlx", "available": True, "status": "available", "models": ["evr/evr-model-b-code"]},
+        ]
+        rec = recommend_best_model(
+            metrics={"avail_ram_mb": 12000.0, "total_ram_mb": 32768.0, "swap_used_mb": 0.0},
+            servers=servers,
+        )
+        self.assertEqual(rec["recommended_model"], "evr/evr-model-b-code")
+        self.assertTrue(rec["recommended_verified"])
 
     def test_obsidian_vault_discover_crawl_incremental_sync_and_write(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -145,8 +129,7 @@ class OnboardPermissionsAndObsidianTests(unittest.TestCase):
             onboard_file = tmp_path / "onboard_config.json"
             perm_file = tmp_path / "permissions.json"
             answers = iter([
-                "embedded",          # backend
-                "y",                 # prefer google
+                "omlx",              # backend
                 "",                  # accept recommended model
                 "n",                 # global web_search = False
                 "y",                 # global file_read
@@ -173,12 +156,9 @@ class OnboardPermissionsAndObsidianTests(unittest.TestCase):
                  patch.object(config, "MODEL_BACKEND", config.MODEL_BACKEND), \
                  patch.object(config, "MLX_MODEL_PATH", config.MLX_MODEL_PATH), \
                  patch.object(config, "OBSIDIAN_VAULTS", list(config.OBSIDIAN_VAULTS)), \
-                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 16000.0, "total_ram_mb": 32768.0}), \
+                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 20000.0, "total_ram_mb": 32768.0}), \
                  patch("core.model_discovery.discover_inference_servers", return_value=[
-                     {"backend": "embedded", "available": True, "status": "available", "endpoint": "in-process", "models": []},
-                     {"backend": "omlx", "available": False, "status": "unavailable", "endpoint": config.OMLX_URL, "models": []},
-                     {"backend": "mlx", "available": False, "status": "missing_package", "endpoint": "in-process", "models": []},
-                     {"backend": "ollama", "available": False, "status": "unavailable", "endpoint": config.OLLAMA_URL, "models": []},
+                     {"backend": "omlx", "available": True, "status": "available", "endpoint": config.OMLX_URL, "models": ["evr/auto", "evr/evr-model-a-chat"]},
                  ]):
                 res = run_onboard(
                     interactive=True,
@@ -189,9 +169,9 @@ class OnboardPermissionsAndObsidianTests(unittest.TestCase):
                 )
                 applied = apply_onboard_defaults(onboard_path=onboard_file, permissions_path=perm_file)
 
-            self.assertEqual(res["config"]["backend"], "embedded")
-            self.assertEqual(res["config"]["model"], "mlx-community/gemma-4-E4B-it-4bit")
-            self.assertEqual(applied["model"], "mlx-community/gemma-4-E4B-it-4bit")
+            self.assertEqual(res["config"]["backend"], "omlx")
+            self.assertEqual(res["config"]["model"], "evr/auto")
+            self.assertEqual(applied["model"], "evr/auto")
             pstore = PermissionStore(perm_file)
             self.assertFalse(pstore.check("shell_exec")[0])
             self.assertTrue(pstore.check("shell_exec", path=ws_dir / "run.py")[0])

@@ -23,10 +23,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import config
 from core.telemetry import get_system_metrics
 from core.throttling import UnifiedMemoryGovernor
-from core.residency import ModelResidencyManager
+from core.residency import ModelResidencyManager, diagnose_evr_generation
 from core.harness import auto_tune_environment, get_harness_profile
 from core.model_manager import (
-    discover_local_models,
     select_and_tune_model,
     download_model_weights,
 )
@@ -34,7 +33,6 @@ from core.hud import run_hud
 from core.model_discovery import (
     apply_fastest_accurate_tuning,
     discover_inference_servers,
-    download_official_google_model,
     list_omlx_models,
     recommend_best_model,
 )
@@ -104,7 +102,7 @@ def _clear_session() -> None:
 def _build_assistant_from_args(args: argparse.Namespace) -> NovaVoiceAssistant:
     extra_flags = config.parse_additional_flags(getattr(args, "additional_flags", None))
     if getattr(args, "backend", None):
-        config.MODEL_BACKEND = args.backend.lower()
+        config.MODEL_BACKEND = config.normalize_backend(args.backend)
         os.environ["NOVA_MODEL_BACKEND"] = config.MODEL_BACKEND
     if getattr(args, "model", None):
         select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
@@ -126,12 +124,11 @@ def cmd_status():
     health = get_system_health()
     residency = ModelResidencyManager()
     profile = get_harness_profile(config.DEFAULT_MODEL)
-    if config.MODEL_BACKEND != "embedded":
-        try:
-            residency.ensure_resident()
-            residency.start_residency_watchdog()
-        except Exception:
-            pass
+    try:
+        residency.ensure_resident()
+        residency.start_residency_watchdog()
+    except Exception:
+        pass
     store = MemoryStore()
 
     print("\033[1;36m====================================================================\033[0m")
@@ -148,23 +145,12 @@ def cmd_status():
     print(f"  • CPU Matrix/SME   : {sme_str}")
 
     print(f"\033[1;34m[NEURAL MODEL RESIDENCY & AUTO-TUNING]\033[0m")
-    if config.MODEL_BACKEND == "embedded":
-        res_str = "\033[1;32m● EMBEDDED MLX (LAZY LOAD)\033[0m"
-    elif config.MODEL_BACKEND == "omlx":
-        res_str = "\033[1;32m● MANAGED BY LOCAL oMLX\033[0m"
-    else:
-        is_res = residency.is_model_loaded()
-        res_str = "\033[1;32m● RESIDENT (LOCKED IN RAM)\033[0m" if is_res else "\033[1;31m○ STANDBY (NOT PINNED)\033[0m"
+    res_str = "\033[1;32m● MANAGED BY EVR UNIVERSE\033[0m"
     print(f"  • Model Name       : {config.DEFAULT_MODEL}")
     print(f"  • Detected Family  : {profile.family.upper()} (temp={profile.temperature}, top_p={profile.top_p}, kv_slots={profile.kv_cache_slots})")
     print(f"  • Residency Status : {res_str}")
-    endpoint = (
-        "in-process"
-        if config.MODEL_BACKEND == "embedded"
-        else config.OMLX_URL if config.MODEL_BACKEND == "omlx" else config.OLLAMA_URL
-    )
     print(f"  • Model Backend    : {config.MODEL_BACKEND}")
-    print(f"  • Engine Endpoint  : {endpoint}")
+    print(f"  • Engine Endpoint  : {config.OMLX_URL}")
     print(f"  • Voice / Whisper  : STT={config.WHISPER_MODEL} ({config.WHISPER_BACKEND}) | TTS={config.VOICE_CLONE_MODEL or config.VOICE_NAME}")
 
     print(f"\033[1;35m[KNOWLEDGE & MEMORY RETENTION]\033[0m")
@@ -210,7 +196,7 @@ def cmd_discard_task(task_id: str):
         print(f"Task {task_id} was not found or is still active.")
 
 
-def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optional[str] = None, extra_flags: Optional[List[str]] = None, revision: Optional[str] = None, prefer_google: bool = False):
+def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optional[str] = None, extra_flags: Optional[List[str]] = None, revision: Optional[str] = None):
     act = (action or "list").lower()
     if act in ("list", "servers"):
         server_models = list_omlx_models()
@@ -219,7 +205,7 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
             for idx, entry in enumerate(server_models, 1):
                 mid = entry["id"]
                 mark = "★" if mid == config.DEFAULT_MODEL else " "
-                tag = " (default)" if mid == "evr-local" else f" [{entry['owned_by']}]"
+                tag = f" [{entry['owned_by']}]"
                 print(f"  {mark} [{idx}] {mid}{tag}")
             print()
         print("\033[1;36m=== INFERENCE SERVERS ON DEVICE ===\033[0m")
@@ -229,44 +215,40 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
             print(f"  {active_mark} [{srv['backend']:<8}] {srv['status']:<16} {srv['endpoint']} (models: {models_str})")
         if act == "servers":
             return
-        print("\n\033[1;36m=== CURATED AUTO-TUNED MODEL FAMILIES ===\033[0m")
+        print("\n\033[1;36m=== MODEL CATALOG (EVR-native; archived entries are listed for reference only) ===\033[0m")
         for key, info in config.MODEL_CATALOG.items():
             marker = "★ ACTIVE" if info["repo_id"] == config.DEFAULT_MODEL else " "
-            print(f"  [{key:<8}] {info['repo_id']} {marker}")
+            archived = info.get("backend") not in config.VALID_MODEL_BACKENDS
+            suffix = " (ARCHIVED: archive/embedded-backends)" if archived else ""
+            print(f"  [{key:<8}] {info['repo_id']} {marker}{suffix}")
             print(f"             • {info['description']}")
             print(f"             • Auto-Tune: temp={info['temperature']}, top_p={info['top_p']}, ctx={info['max_context_tokens']}, kv_slots={info['kv_slots']}")
-        local = discover_local_models()
-        if local:
-            print("\n\033[1;33m=== LOCALLY DISCOVERED MODELS ON DEVICE ===\033[0m")
-            for item in local:
-                print(f"  • [{item['family'].upper():<8}] {item['name']} -> {item['path']}")
-        rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=prefer_google)
+        rec = recommend_best_model(goal="fastest_accurate")
         print(f"\n\033[1;32m★ Recommended (fastest accurate):\033[0m {rec['recommended_model']} via {rec['recommended_backend']}")
         return
 
     if act == "recommend":
-        rec = recommend_best_model(goal="fastest_accurate", prefer_official_google=prefer_google)
+        rec = recommend_best_model(goal="fastest_accurate")
         print(json.dumps(rec, indent=2))
         return
 
     if act in ("select", "use", "tune"):
         if not target:
-            print("Error: specify a model family (gemma, qwen, deepseek, gpt-oss / get-oss) or repo ID.")
+            print("Error: specify an EVR model (evr/auto, evr/evr-model-a-chat, evr/evr-model-b-code) or server model ID.")
             return
-        tuned = select_and_tune_model(target, backend=backend, persist=True)
+        try:
+            tuned = select_and_tune_model(target, backend=backend, persist=True)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return
         tuned = apply_fastest_accurate_tuning(tuned["model_name"], persist=True)
         print(f"\033[1;32m✔ Auto-tuned (fastest accurate) for model:\033[0m {tuned['model_name']} [{config.MODEL_BACKEND}]")
         print(json.dumps(tuned, indent=2))
         return
 
-    if act == "google-download":
-        res = download_official_google_model(target or "gemma4", revision=revision)
-        print(json.dumps(res, indent=2))
-        return
-
     if act in ("download", "pull"):
         if not target:
-            print("Error: specify a model family (gemma, qwen, deepseek, gpt-oss / get-oss) or HF repo ID to download.")
+            print("Error: model downloads are unsupported; EVR Universe serves the weights.")
             return
         print(f"⬇ Downloading model '{target}' into {config.MODELS_DIR} and auto-tuning environment...")
         res = download_model_weights(target, additional_flags=extra_flags, revision=revision)
@@ -431,10 +413,32 @@ def cmd_doctor() -> int:
         "model": bool(config.DEFAULT_MODEL),
         "notes_dir": config.DESKTOP_STORAGE_DIR.parent.exists(),
     }
+    try:
+        config.normalize_backend(config.MODEL_BACKEND)
+        checks["backend=EVR"] = True
+    except ValueError:
+        checks["backend=EVR"] = False
     print("Nova-Claw doctor")
     for name, ok in checks.items():
         print(f"  {'✓' if ok else '✗'} {name}")
-    return 0 if all(checks.values()) else 1
+
+    diag: Optional[Dict[str, Any]] = None
+    if os.getenv("NOVA_SKIP_EVR_DIAGNOSTIC") != "1":
+        diag = diagnose_evr_generation()
+        print(f"  {'✓' if diag['ok'] else '✗'} EVR generation ({diag['model']} @ {diag['endpoint']})")
+        if diag.get("status"):
+            print(f"      status: {diag['status']}")
+        if diag.get("issues"):
+            print(f"      issues: {', '.join(diag['issues'])}")
+        if diag.get("warnings"):
+            print(f"      warnings: {', '.join(diag['warnings'])}")
+        if diag.get("sample"):
+            print(f"      sample: {diag['sample']!r}")
+        if not diag["ok"]:
+            print("      fix: start EVR Universe (`scripts/claw repl`) and check ~/.evr/evrd.log;")
+            print("           the server must run a real model, not a deterministic placeholder backend.")
+    ok = all(checks.values()) and (diag is None or bool(diag["ok"]))
+    return 0 if ok else 1
 
 
 def cmd_jobs(status=None, limit=50):
@@ -450,7 +454,7 @@ def cmd_jobs(status=None, limit=50):
 
 
 def _add_shared_runtime_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--model", type=str, default=None, help="Select/override model (gemma, qwen, deepseek, gpt-oss / get-oss, or HF repo)")
+    parser.add_argument("--model", type=str, default=None, help="Select an EVR model (evr/auto, evr/evr-model-a-chat, evr/evr-model-b-code, or server model ID)")
     parser.add_argument("--backend", type=str, choices=("omlx",), default=None, help="Use the EVR Universe backend")
     parser.add_argument("--whisper-model", type=str, default=None, help="Open-source Whisper model (e.g. base.en, small.en, large-v3-turbo)")
     parser.add_argument("--whisper-backend", type=str, default=None, help="Whisper engine (auto, mlx_whisper, openai_whisper, faster_whisper, whisper_cpp)")
@@ -466,10 +470,13 @@ def _add_shared_runtime_flags(parser: argparse.ArgumentParser) -> None:
 def _execute_command(args: argparse.Namespace) -> None:
     if args.command == "status" or not args.command:
         if getattr(args, "backend", None):
-            config.MODEL_BACKEND = args.backend.lower()
+            config.MODEL_BACKEND = config.normalize_backend(args.backend)
             os.environ["NOVA_MODEL_BACKEND"] = config.MODEL_BACKEND
         if getattr(args, "model", None):
-            select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
+            try:
+                select_and_tune_model(args.model, backend=getattr(args, "backend", None), persist=False)
+            except ValueError as exc:
+                raise SystemExit(f"Error: {exc}")
         cmd_status()
     elif args.command == "hud":
         assistant = _build_assistant_from_args(args)
@@ -489,7 +496,6 @@ def _execute_command(args: argparse.Namespace) -> None:
             backend=args.backend,
             extra_flags=config.parse_additional_flags(args.additional_flags),
             revision=args.model_revision,
-            prefer_google=getattr(args, "google", False),
         )
     elif args.command == "onboard":
         if getattr(args, "status", False):
@@ -498,7 +504,6 @@ def _execute_command(args: argparse.Namespace) -> None:
             res = run_onboard(
                 interactive=not getattr(args, "defaults", False),
                 apply_defaults=getattr(args, "defaults", False),
-                prefer_google=getattr(args, "google", False),
             )
             print(json.dumps(res, indent=2))
     elif args.command == "obsidian":
@@ -550,7 +555,7 @@ def _execute_command(args: argparse.Namespace) -> None:
             if not res.get("ok"):
                 raise SystemExit(1)
         elif act == "reset":
-            print(json.dumps(mgr.reset(prefer_google=getattr(args, "google", False)), indent=2, default=str))
+            print(json.dumps(mgr.reset(), indent=2, default=str))
         elif act == "apply":
             print(json.dumps(mgr.apply_profile(getattr(args, "config_target", None) or "fast"), indent=2, default=str))
         elif act == "lock":
@@ -688,14 +693,12 @@ def main():
     _add_shared_runtime_flags(live_p)
 
     model_p = subparsers.add_parser("model", help="Discover servers, recommend, auto-tune, list, or download models")
-    model_p.add_argument("action", nargs="?", choices=("list", "servers", "recommend", "select", "use", "tune", "download", "pull", "google-download"), default="list")
-    model_p.add_argument("target", nargs="?", default=None, help="Model family (gemma4, qwen3.5, deepseek, gpt-oss) or repo ID")
-    model_p.add_argument("--google", action="store_true", help="Prefer official Google/Gemma base models")
+    model_p.add_argument("action", nargs="?", choices=("list", "servers", "recommend", "select", "use", "tune", "download", "pull"), default="list")
+    model_p.add_argument("target", nargs="?", default=None, help="EVR model ID (evr/auto, evr/evr-model-a-chat, evr/evr-model-b-code) or server model ID")
     _add_shared_runtime_flags(model_p)
 
     onboard_p = subparsers.add_parser("onboard", help="Interactive setup wizard for server, model, tools, workspaces, and Obsidian")
     onboard_p.add_argument("--defaults", action="store_true", help="Apply recommended fastest-accurate defaults non-interactively")
-    onboard_p.add_argument("--google", action="store_true", help="Prefer official Google/Gemma base model")
     onboard_p.add_argument("--status", action="store_true", help="Print saved onboarding defaults")
 
     obs_p = subparsers.add_parser("obsidian", help="Obsidian 2nd-brain vault discovery, sync, and search")
@@ -712,7 +715,6 @@ def main():
     cfg_p = subparsers.add_parser("config", help="Unified versioned config control (`claw-config`)")
     cfg_p.add_argument("config_action", nargs="?", choices=("status", "show", "verify", "reset", "apply", "lock", "unlock", "save-last"), default="show")
     cfg_p.add_argument("config_target", nargs="?", default=None, help="Profile name for `apply` (fast, accurate, safe_mutation)")
-    cfg_p.add_argument("--google", action="store_true", help="Prefer Google/Gemma on reset")
 
     tools_p = subparsers.add_parser("tools", help="Refresh, search, and inspect installed system CLIs and macOS apps")
     tools_p.add_argument("tools_action", nargs="?", choices=("refresh", "scan", "search", "inspect"), default="refresh")

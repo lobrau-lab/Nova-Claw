@@ -1,5 +1,8 @@
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import config
@@ -34,18 +37,14 @@ class FakeResponse:
 
 
 class OmlxBackendTests(unittest.TestCase):
-    def test_default_model_is_the_embedded_qwen(self):
+    def test_default_model_is_evr_auto_and_backend_is_omlx(self):
         import importlib
-        import os
 
         with patch.dict(os.environ, {"NOVA_IGNORE_MODEL_STATE": "1"}):
             importlib.reload(config)
             try:
-                self.assertEqual(
-                    config.DEFAULT_MODEL,
-                    "mlx-community/Qwen3.5-35B-A3B-4bit",
-                )
-                self.assertEqual(config.MODEL_BACKEND, "embedded")
+                self.assertEqual(config.DEFAULT_MODEL, "evr/auto")
+                self.assertEqual(config.MODEL_BACKEND, "omlx")
                 self.assertFalse(config.ENABLE_OFFLINE_FALLBACK)
             finally:
                 os.environ.pop("NOVA_IGNORE_MODEL_STATE", None)
@@ -76,11 +75,10 @@ class OmlxBackendTests(unittest.TestCase):
 
     def test_probe_omlx_status_classifies_http_and_transport_states(self):
         import io
-        import os
         import urllib.error
 
         manager = ModelResidencyManager.__new__(ModelResidencyManager)
-        manager.model_name = "gemma-4-E4B"
+        manager.model_name = "evr/auto"
 
         # 401 -> auth_error (not unavailable)
         err_401 = urllib.error.HTTPError(f"{config.OMLX_URL}/v1/models", 401, "Unauthorized", {}, io.BytesIO(b""))
@@ -113,27 +111,8 @@ class OmlxBackendTests(unittest.TestCase):
             st = manager._probe_omlx_status()
         self.assertEqual(st["status"], "protocol_error")
 
-    def test_embedded_surfaces_omlx_auth_error_instead_of_collapsing_to_unreachable(self):
-        import io
-        import urllib.error
-
-        manager = ModelResidencyManager.__new__(ModelResidencyManager)
-        manager.backend = "embedded"
-        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
-        manager._last_omlx_probe_error = None
-
-        err_401 = urllib.error.HTTPError(f"{config.OMLX_URL}/v1/models", 401, "Unauthorized", {}, io.BytesIO(b""))
-        with patch.object(manager, "_chat_embedded", side_effect=RuntimeError("insufficient available RAM")), \
-             patch("core.residency.urllib.request.urlopen", side_effect=err_401):
-            with self.assertRaises(RuntimeError) as ctx:
-                manager.chat([{"role": "user", "content": "hi"}])
-
-        self.assertIn("insufficient available RAM", str(ctx.exception))
-        self.assertIn("oMLX authentication failed (HTTP 401)", str(ctx.exception))
-
     def test_omlx_env_key_precedence_and_credential_redaction(self):
         import io
-        import os
         import urllib.error
 
         manager = ModelResidencyManager.__new__(ModelResidencyManager)
@@ -160,9 +139,30 @@ class OmlxBackendTests(unittest.TestCase):
         self.assertIn("[REDACTED]", str(ctx.exception))
         self.assertIn(config.DEFAULT_MODEL, str(ctx.exception))
 
-    def test_probe_omlx_excludes_non_chat_models_and_prefers_configured_omlx_id(self):
+    def test_api_key_prefers_env_then_evr_token_and_never_uses_legacy_omlx_key(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            evr_dir = Path(tmp) / ".evr"
+            evr_dir.mkdir()
+            (evr_dir / "auth_token").write_text("evr-token-64\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"HOME": tmp, "OMLX_API_KEY": "env-key"}, clear=True), \
+                 patch.object(config, "OMLX_URL", "http://127.0.0.1:8080"):
+                self.assertEqual(ModelResidencyManager._resolve_omlx_api_key(), "env-key")
+
+            with patch.dict(os.environ, {"HOME": tmp}, clear=True), \
+                 patch.object(config, "OMLX_API_KEY", "legacy-settings-key"), \
+                 patch.object(config, "OMLX_URL", "http://127.0.0.1:8080"):
+                self.assertEqual(ModelResidencyManager._resolve_omlx_api_key(), "evr-token-64")
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            with patch.dict(os.environ, {"HOME": tmp}, clear=True), \
+                 patch.object(config, "OMLX_API_KEY", "legacy-settings-key"), \
+                 patch.object(config, "OMLX_URL", "http://127.0.0.1:8080"):
+                self.assertEqual(ModelResidencyManager._resolve_omlx_api_key(), "")
+
+    def test_probe_omlx_excludes_non_chat_models_and_prefers_configured_id(self):
         manager = ModelResidencyManager.__new__(ModelResidencyManager)
-        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+        manager.model_name = "evr/auto"
 
         embed_only = FakeResponse()
         embed_only.read = lambda: json.dumps({"data": [{"id": "bge-large-en-v1.5"}, {"id": "nomic-embed-text"}]}).encode()
@@ -172,50 +172,16 @@ class OmlxBackendTests(unittest.TestCase):
         self.assertIn("non-chat", st_embed["detail"])
 
         mixed = FakeResponse()
-        omlx_gemma = config.MODEL_CATALOG["gemma"]["omlx_id"]
-        mixed.read = lambda: json.dumps({"data": [{"id": "bge-large-en-v1.5"}, {"id": omlx_gemma}]}).encode()
+        evr_chat = config.MODEL_CATALOG["evr-chat"]["omlx_id"]
+        mixed.read = lambda: json.dumps({"data": [{"id": "bge-large-en-v1.5"}, {"id": evr_chat}]}).encode()
         with patch("core.residency.urllib.request.urlopen", return_value=mixed):
             st_mixed = manager._probe_omlx_status()
         self.assertEqual(st_mixed["status"], "available")
-        self.assertEqual(st_mixed["model"], omlx_gemma)
-
-    def test_embedded_fallback_skips_embedding_and_completes_chat_with_second_model(self):
-        manager = ModelResidencyManager.__new__(ModelResidencyManager)
-        manager.backend = "embedded"
-        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
-        manager._last_omlx_probe_error = None
-
-        models_resp = FakeResponse()
-        models_resp.read = lambda: json.dumps({
-            "data": [{"id": "bge-large-en-v1.5"}, {"id": "custom-chat-mlx-4bit"}]
-        }).encode()
-
-        chat_resp = FakeResponse()
-        chat_resp.read = lambda: json.dumps({
-            "choices": [{"message": {"role": "assistant", "content": "ok from chat model", "tool_calls": []}}],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 4},
-        }).encode()
-
-        seen_chat_models = []
-
-        def _fake_urlopen(req, timeout=0):
-            if req.full_url.endswith("/v1/models"):
-                return models_resp
-            body = json.loads(req.data.decode("utf-8"))
-            seen_chat_models.append(body["model"])
-            return chat_resp
-
-        with patch.object(manager, "_chat_embedded", side_effect=RuntimeError("insufficient available RAM")), \
-             patch("core.residency.urllib.request.urlopen", side_effect=_fake_urlopen):
-            res = manager.chat([{"role": "user", "content": "summarize status"}])
-
-        self.assertEqual(seen_chat_models, ["custom-chat-mlx-4bit"])
-        self.assertEqual(res["message"]["content"], "ok from chat model")
-        self.assertEqual(manager.model_name, "mlx-community/Qwen3.5-35B-A3B-4bit")
+        self.assertEqual(st_mixed["model"], evr_chat)
 
     def test_probe_omlx_skips_nova_claw_self_provider_on_evrd(self):
         manager = ModelResidencyManager.__new__(ModelResidencyManager)
-        manager.model_name = "mlx-community/Qwen3.5-35B-A3B-4bit"
+        manager.model_name = "evr/auto"
 
         evrd_models = FakeResponse()
         evrd_models.read = lambda: json.dumps({

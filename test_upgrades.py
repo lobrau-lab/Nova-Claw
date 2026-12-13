@@ -2,6 +2,7 @@
 """Unit tests for claw-config, system CLI discovery, generic MCP client, audio studio, self_patch, and minutes keeper."""
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -32,23 +33,20 @@ class UpgradesTests(unittest.TestCase):
                  patch.object(config, "PERMISSIONS_PATH", perm), \
                  patch.object(config, "MODEL_STATE_PATH", mstate), \
                  patch.object(config, "LAST_RUN_STATE_PATH", lrun), \
-                 patch.object(config, "DEFAULT_MODEL", "mlx-community/gemma-4-E4B-it-4bit"), \
-                 patch.object(config, "EMBEDDED_MODEL", "mlx-community/gemma-4-E4B-it-4bit"), \
-                 patch.object(config, "MODEL_BACKEND", "embedded"), \
-                 patch.object(config, "MLX_MODEL_PATH", "mlx-community/gemma-4-E4B-it-4bit"), \
-                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 16000.0, "total_ram_mb": 32768.0}), \
+                 patch.object(config, "DEFAULT_MODEL", "evr/auto"), \
+                 patch.object(config, "EMBEDDED_MODEL", "evr/auto"), \
+                 patch.object(config, "MODEL_BACKEND", "omlx"), \
+                 patch.object(config, "MLX_MODEL_PATH", "evr/auto"), \
+                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 20000.0, "total_ram_mb": 32768.0}), \
                  patch("core.model_discovery.discover_inference_servers", return_value=[
-                     {"backend": "embedded", "available": True, "status": "available", "endpoint": "in-process", "models": []},
-                     {"backend": "omlx", "available": False, "status": "unavailable", "endpoint": config.OMLX_URL, "models": []},
-                     {"backend": "mlx", "available": False, "status": "missing_package", "endpoint": "in-process", "models": []},
-                     {"backend": "ollama", "available": False, "status": "unavailable", "endpoint": config.OLLAMA_URL, "models": []},
+                     {"backend": "omlx", "available": True, "status": "available", "endpoint": config.OMLX_URL, "models": ["evr/auto"]},
                  ]):
                 saved = save_last_run_defaults(last_input="check", last_output="ok", onboard_path=onb, last_run_path=lrun)
                 self.assertEqual(saved["last_input"], "check")
                 shown = show_all_config()
-                self.assertEqual(shown["active_model"], "mlx-community/gemma-4-E4B-it-4bit")
-                reset = reset_all_config(prefer_google=True)
-                self.assertEqual(reset["config"]["model"], "mlx-community/gemma-4-E4B-it-4bit")
+                self.assertEqual(shown["active_model"], "evr/auto")
+                reset = reset_all_config()
+                self.assertEqual(reset["config"]["model"], "evr/auto")
 
     def test_system_discovery_indexes_clis_and_apps(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -112,7 +110,8 @@ class UpgradesTests(unittest.TestCase):
             writer = SqliteWriterActor(db_path=tmp_path / "arb.db")
             try:
                 arb = ArbiterStore(writer)
-                with patch.object(config, "APP_DIR", tmp_path):
+                with patch("core.self_improve._repo_root", return_value=tmp_path), \
+                     patch.dict(os.environ, {"NOVA_SKIP_EVR_DIAGNOSTIC": "1"}):
                     info = self_inspect(arbiter=arb)
                     self.assertEqual(info["python_modules"], 2)
 
@@ -169,12 +168,9 @@ class UpgradesTests(unittest.TestCase):
                  patch.object(config, "EMBEDDED_MODEL", config.EMBEDDED_MODEL), \
                  patch.object(config, "MODEL_BACKEND", config.MODEL_BACKEND), \
                  patch.object(config, "MLX_MODEL_PATH", config.MLX_MODEL_PATH), \
-                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 16000.0, "total_ram_mb": 32768.0}), \
+                 patch("core.model_discovery.get_system_metrics", return_value={"avail_ram_mb": 20000.0, "total_ram_mb": 32768.0}), \
                  patch("core.model_discovery.discover_inference_servers", return_value=[
-                     {"backend": "embedded", "available": True, "status": "available", "endpoint": "in-process", "models": []},
-                     {"backend": "omlx", "available": False, "status": "unavailable", "endpoint": config.OMLX_URL, "models": []},
-                     {"backend": "mlx", "available": False, "status": "missing_package", "endpoint": "in-process", "models": []},
-                     {"backend": "ollama", "available": False, "status": "unavailable", "endpoint": config.OLLAMA_URL, "models": []},
+                     {"backend": "omlx", "available": True, "status": "available", "endpoint": config.OMLX_URL, "models": ["evr/auto"]},
                  ]):
                 mgr = ConfigSnapshotManager(snapshot_path=snap_file)
                 ver = mgr.verify()
@@ -191,7 +187,7 @@ class UpgradesTests(unittest.TestCase):
                     mgr.apply_profile("fast")
                 mgr.unlock()
 
-                reset_res = mgr.reset(prefer_google=True)
+                reset_res = mgr.reset()
                 self.assertTrue(Path(reset_res["backup_path"]).is_file())
                 self.assertTrue(reset_res["verified"]["ok"])
 

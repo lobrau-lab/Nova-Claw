@@ -43,7 +43,6 @@ from skills.obsidian_brain import (
     write_obsidian_note,
 )
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
-from core.model_router import hot_swap_select, prima_route, route_model
 from core.permissions import PermissionStore
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
@@ -837,42 +836,6 @@ class NovaVoiceAssistant:
             config.MAX_AGENT_STEPS,
             max(1, int(max_steps)),
         )
-
-        if (
-            not resume_task_id
-            and config.MODEL_ROUTING_MODE == "auto"
-            and getattr(self.residency, "backend", config.MODEL_BACKEND) != "omlx"
-        ):
-            metrics = get_system_metrics()
-            decision = prima_route(user_text, history=self.history)
-            swap = hot_swap_select(decision, metrics=metrics)
-            self.last_route = swap
-            route = route_model(user_text, metrics)
-            candidate_key = swap["model"] if decision["target"] == "CONVERSATION" else route["model"]
-            from core.model_manager import check_model_requirements, resolve_model_choice, select_and_tune_model
-            current_model = getattr(self.residency, "model_name", "")
-            current_backend = getattr(self.residency, "backend", config.MODEL_BACKEND)
-            target_repo = resolve_model_choice(candidate_key)["repo_id"]
-            chosen_key: Optional[str] = None
-            if target_repo != current_model and check_model_requirements(candidate_key)["ok"]:
-                chosen_key = candidate_key
-            elif current_model and not check_model_requirements(current_model, backend=current_backend)["ok"]:
-                # Current model cannot run (e.g., RAM too tight); fall back to smallest runnable catalog model.
-                candidates = sorted(
-                    config.MODEL_CATALOG.items(),
-                    key=lambda kv: int(kv[1].get("required_memory_mb", 0)),
-                )
-                for key, entry in candidates:
-                    if check_model_requirements(key, backend=entry.get("backend"))["ok"]:
-                        chosen_key = key
-                        break
-            if chosen_key:
-                tuned = select_and_tune_model(chosen_key, persist=False)
-                if hasattr(self.residency, "switch_model"):
-                    self.residency.switch_model(tuned["model_name"], tuned["backend"])
-                else:
-                    self.residency.model_name = tuned["model_name"]
-                    self.residency.backend = tuned["backend"]
 
         base_prompt = (
             "You are Nova (Claw), an autonomous live on-device intelligence and coding agent running on Apple Silicon (M5, 32GB Unified RAM). "

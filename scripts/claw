@@ -88,7 +88,19 @@ fi
 case "$1" in
   memory)
     shift
+    start_evr_universal
+    export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+    export OMLX_URL="$EVR_URL"
     exec "$PY" "$NOVA_HOME/nova.py" ask "Use memory_search to find: $*" --no-voice
+    ;;
+  continue)
+    shift
+    start_evr_universal
+    export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+    export OMLX_URL="$EVR_URL"
+    exec "$PY" "$NOVA_HOME/nova.py" continue "$@"
     ;;
   job)
     shift
@@ -109,7 +121,7 @@ case "$1" in
     export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
     exec "$PY" "$NOVA_HOME/nova.py" "$@"
     ;;
-  status|clean|doctor|live|train|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|continue|discard-task|onboard|obsidian|outbox|config|tools|mcp|self-check|minutes|pick-launch|--help|-h|--api-version)
+  status|clean|doctor|live|train|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|discard-task|onboard|obsidian|outbox|config|tools|mcp|self-check|minutes|pick-launch|--help|-h|--api-version)
     exec "$PY" "$NOVA_HOME/nova.py" "$@"
     ;;
   *)

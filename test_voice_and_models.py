@@ -22,12 +22,12 @@ class VoiceAndModelTests(unittest.TestCase):
         synthesizer.additional_flags = ["--temperature", "0.7", "--nfe-step=8"]
         self.assertEqual(synthesizer._in_process_options(), {"temperature": 0.7, "nfe_step": 8})
 
-    def test_model_download_requires_immutable_revision(self):
+    def test_model_download_is_unsupported_in_evr_native_runtime(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NOVA_MODEL_REVISION", None)
             result = download_model_weights("qwen", target_dir=Path(directory))
-        self.assertEqual(result["status"], "FAILED")
-        self.assertIn("immutable revision", result["error"])
+        self.assertEqual(result["status"], "UNSUPPORTED")
+        self.assertIn("EVR-native", result["error"])
 
 
 if __name__ == "__main__":

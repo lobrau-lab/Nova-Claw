@@ -156,9 +156,14 @@ class ConfigSnapshotManager:
     def verify(self) -> Dict[str, Any]:
         """Validate current configuration and persist a verified snapshot with timestamp & hash."""
         view = self.build_effective_view()
+        try:
+            config.normalize_backend(view["backend"])
+            valid_backend = True
+        except ValueError:
+            valid_backend = False
         checks = {
             "has_model": bool(view["model"]),
-            "valid_backend": view["backend"] in ("embedded", "omlx", "mlx", "ollama"),
+            "valid_backend": valid_backend,
             "valid_profile": view["profile"] in RUNTIME_PROFILES,
             "permissions_loaded": isinstance(view["global_permissions"], dict),
         }
@@ -199,7 +204,7 @@ class ConfigSnapshotManager:
         verified["applied_profile"] = key
         return verified
 
-    def reset(self, *, prefer_google: bool = False) -> Dict[str, Any]:
+    def reset(self) -> Dict[str, Any]:
         """Create a timestamped backup of the current config before resetting to defaults."""
         snap = self._load_snapshot()
         if snap.get("locked"):
@@ -209,6 +214,6 @@ class ConfigSnapshotManager:
         backup_path = backup_dir / f"config_backup_{int(time.time())}.json"
         backup_path.write_text(json.dumps(self.build_effective_view(), indent=2), encoding="utf-8")
 
-        reset_res = reset_all_config(prefer_google=prefer_google)
+        reset_res = reset_all_config()
         verified = self.verify()
         return {"backup_path": str(backup_path), "reset": reset_res, "verified": verified}

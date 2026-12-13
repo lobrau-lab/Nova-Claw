@@ -10,6 +10,7 @@ Validates any self-edit inside `config.APP_DIR` by:
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import uuid
@@ -18,11 +19,12 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import config
 from core.arbiter import ArbiterStore, CandidateDelta, EffectIntent
+from core.residency import diagnose_evr_generation
 
 
 def self_inspect(*, arbiter: Optional[ArbiterStore] = None) -> Dict[str, Any]:
-    """Return a structured summary of Nova-Claw's codebase, tests, and Arbiter state."""
-    root = Path(config.APP_DIR).resolve()
+    """Return a structured summary of Nova-Claw's codebase, tests, Arbiter state, and EVR health."""
+    root = _repo_root()
     py_files = [
         str(p.relative_to(root))
         for p in sorted(root.rglob("*.py"))
@@ -35,6 +37,7 @@ def self_inspect(*, arbiter: Optional[ArbiterStore] = None) -> Dict[str, Any]:
         "backend": config.MODEL_BACKEND,
         "python_modules": len(py_files),
         "test_modules": len(test_files),
+        "evr": None if os.getenv("NOVA_SKIP_EVR_DIAGNOSTIC") == "1" else diagnose_evr_generation(),
         "arbiter_metrics": arbiter.get_metrics() if arbiter is not None else None,
     }
 
@@ -48,11 +51,11 @@ def self_patch_with_gate(
     arbiter: Optional[ArbiterStore] = None,
     timeout: float = 60.0,
 ) -> Dict[str, Any]:
-    """Apply an exact edit inside `APP_DIR`, run `unittest`, and rollback automatically if tests fail."""
-    root = Path(config.APP_DIR).resolve()
+    """Apply an exact edit inside the repository, run `unittest`, and rollback automatically if tests fail."""
+    root = _repo_root().resolve()
     target = (root / relative_path).resolve()
     if root not in target.parents and target != root:
-        raise PermissionError(f"self_patch target escapes APP_DIR: {relative_path}")
+        raise PermissionError(f"self_patch target escapes the repository: {relative_path}")
     if not target.is_file():
         raise FileNotFoundError(f"self_patch target not found: {target}")
 
@@ -158,7 +161,8 @@ def run_janitor(*, max_age_hours: float = 24.0) -> Dict[str, Any]:
     freed_bytes = 0
     cutoff = time.time() - max_age_hours * 3600.0
 
-    for root in (_repo_root(), Path("/Users/tk/projects/evr-universe")):
+    evr_root = Path(os.getenv("NOVA_EVR_ROOT", str(_repo_root().parent / "evr-universe"))).expanduser()
+    for root in (_repo_root(), evr_root):
         if not root.is_dir():
             continue
         for cache_dir in list(root.rglob("__pycache__")) + list(root.rglob(".pytest_cache")):

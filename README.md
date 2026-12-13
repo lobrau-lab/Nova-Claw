@@ -1,6 +1,6 @@
 # Nova-Claw
 
-Local-first autonomous coding, systems, and voice agent built for Apple Silicon (M5, 32 GB Unified Memory). Nova-Claw pairs in-process MLX model residency and authenticated oMLX fallback with a Unix-domain-socket P0 supervisor, serialized SQLite WAL memory, deterministic task routing, and a full-screen terminal HUD (`claw-hud`).
+Local-first autonomous coding, systems, and voice agent built for Apple Silicon (M5, 32 GB Unified Memory). Nova-Claw is EVR-native: it pairs the authenticated EVR Universe model server with a Unix-domain-socket P0 supervisor, serialized SQLite WAL memory, deterministic static routing, and a full-screen terminal HUD (`claw-hud`).
 
 ## Architecture & Repository Layout
 
@@ -68,37 +68,33 @@ sh scripts/install_embedded.sh ./venv/bin/python
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.lobrau-lab.nova-claw.plist"
 ```
 
-## Model Backends, Catalog & Routing
+## Model Backend, Catalog & Routing
 
-Nova-Claw supports four backend modes (`NOVA_MODEL_BACKEND`, default `embedded`):
+Nova-Claw is **EVR-native**. The only supported inference backend is `omlx` (`NOVA_MODEL_BACKEND=omlx`), an OpenAI-compatible HTTP client pointed at an authenticated **EVR Universe** server (default `http://127.0.0.1:8080`). The old in-process `embedded`/`mlx` and `ollama` runtimes were archived at git tag `archive/embedded-backends`; asking for them now raises an explicit error instead of silently falling back.
 
 | Backend | Transport | Notes |
 |---|---|---|
-| `embedded` | In-process `mlx-vlm` | Default; lazy-loads on first inference, prefers local weights in `~/Desktop/DeepClaw_Models`, falls back to live oMLX if available |
-| `omlx` | HTTP (`http://127.0.0.1:8000`) | OpenAI-compatible `/v1/chat/completions`; resolves bearer key from `OMLX_API_KEY` or `~/.omlx/settings.json` (`auth.api_key`) |
-| `mlx` | In-process `mlx-lm` | Requires `mlx_lm` installed in `venv` |
-| `ollama` | HTTP (`http://127.0.0.1:11434`) | Local Ollama endpoint |
+| `omlx` (only) | HTTP (`http://127.0.0.1:8080`) | OpenAI-compatible `/v1/chat/completions`; bearer key resolves from `OMLX_API_KEY`, then `~/.evr/auth_token`, then legacy `~/.omlx/settings.json` (non-`:8080` only) |
 
-### Curated Model Catalog (`config.MODEL_CATALOG`)
+### EVR Model Catalog (`config.MODEL_CATALOG`)
 
-| Key | Repo ID | Default Backend | Required RAM (+3,225.6 MB Reserve) |
+| Key | Server model ID | Max tokens | Notes |
 |---|---|---|---|
-| `qwen3.5` (default) | `mlx-community/Qwen3.5-35B-A3B-4bit` | `embedded` | `18,000 MB` (`21,226 MB` total) |
-| `qwen2.5` | `mlx-community/Qwen2.5-Coder-32B-Instruct-4bit` | `embedded` | `18,000 MB` (`21,226 MB` total) |
-| `gemma4` | `mlx-community/gemma-4-E4B-it-4bit` | `embedded` | `8,000 MB` (`11,226 MB` total) |
-| `gemma3` / `gemma` | `mlx-community/gemma-3-27b-it-4bit` | `embedded` | `19,000 MB` (`22,226 MB` total) |
-| `deepseek` | `mlx-community/DeepSeek-R1-Distill-Qwen-32B-4bit` | `mlx` | `24,000 MB` (`27,226 MB` total) |
-| `gpt-oss` | `mlx-community/gpt-oss-20b-4bit` | `mlx` | `16,000 MB` (`19,226 MB` total) |
+| `evr-auto` (default) | `evr/auto` | `32` | Server-side router model |
+| `evr-chat` | `evr/evr-model-a-chat` | `512` | Chat / general |
+| `evr-code` | `evr/evr-model-b-code` | `2048` | Coding, bounded by `min(budget, context/32k)` at runtime |
 
-### Routing & Fallback Behavior
+Archived `qwen`, `gemma`, `deepseek`, `gpt-oss` catalog entries remain visible in `claw model list` for reference but `claw model select` refuses them.
 
-- **Exact `repo_id` resolution**: `resolve_model_choice()` matches full `repo_id`, `omlx_id`, and local `DeepClaw_Models` folder suffixes before falling back to family defaults (preventing `gemma-4-E4B-it-4bit` from colliding with `gemma3` or `qwen2.5` with `qwen3.5`).
-- **Safe auto-routing (`NOVA_MODEL_ROUTING=auto`)**: `NovaVoiceAssistant` checks `check_model_requirements()` before switching models. If a routed model requires an uninstalled backend (such as `mlx_lm` for `deepseek`/`gpt-oss`) or exceeds available RAM, auto-routing skips it and steps down to the smallest runnable catalog model (e.g., `gemma4`) when needed.
-- **oMLX fallback & diagnostics**: When embedded loading fails (RAM shortfall, missing local weights, or `HF_HUB_OFFLINE`), `ModelResidencyManager.chat()` probes `OMLX_URL/v1/models`:
+### Routing & Diagnostics
+
+- **Exact model resolution**: `resolve_model_choice()` matches a catalog alias, an `omlx_id`, or an arbitrary EVR server model ID. Unknown IDs are sent to the server as-is — Nova never invents or silently substitutes a model.
+- **Verified recommendations only**: `recommend_best_model()` only recommends models the live EVR server actually advertises, and sets `recommended_verified` accordingly.
+- **EVR diagnostics (`diagnose_evr_generation`)**: `claw doctor` and `self_inspect` probe `OMLX_URL/v1/models` and issue one tiny completion, then report auth/transport failure, unadvertised model, empty output, canned placeholder output, non-ASCII output, missing usage, zero tokens, or `finish_reason=length`.
   - Classifies `200` (available), `401`/`403` (`auth_error`), `404`/HTTP errors (`endpoint_error`), timeouts (`timeout`), connection failures (`unavailable`), and malformed/empty payloads (`protocol_error`).
   - Filters out non-chat models (`embed`, `bge-`, `e5-`, `minilm`, `rerank`, `whisper`, `kokoro`, `tts`, `flux`, `sdxl`, `diffusion`) and prefers `self.model_name` or catalog `omlx_id` entries.
   - Redacts bearer tokens and `OMLX_API_KEY` from all error strings.
-  - Restores `self.model_name` in a `finally:` block after fallback inference.
+  - Set `NOVA_SKIP_EVR_DIAGNOSTIC=1` to skip the live completion probe (e.g. offline test runs).
 
 ## CLI & `claw-hud` Usage
 

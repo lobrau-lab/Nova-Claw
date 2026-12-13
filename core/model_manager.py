@@ -7,9 +7,6 @@ for Gemma, Qwen, DeepSeek, and gpt-oss (get-oss).
 
 import json
 import os
-import subprocess
-import sys
-import importlib.util
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 import config
@@ -32,7 +29,12 @@ def _normalize_model_choice(choice: str) -> str:
 
 
 def resolve_model_choice(choice: str) -> Dict[str, Any]:
-    """Resolves a shorthand family name ('gemma', 'qwen', 'deepseek', 'gpt-oss', 'get-oss') or repo ID."""
+    """Resolve a catalog alias to its entry, or an arbitrary EVR server model ID.
+
+    Exact catalog matches (including archived embedded/MLX entries) are returned as-is
+    so `select_and_tune_model` can refuse them explicitly. Anything else is treated as
+    a server model ID served by EVR Universe.
+    """
     clean = _normalize_model_choice(choice)
     low = clean.lower()
     for key, entry in config.MODEL_CATALOG.items():
@@ -47,48 +49,15 @@ def resolve_model_choice(choice: str) -> Dict[str, Any]:
         ):
             return dict(entry)
     family = detect_model_family(clean)
-    if family in config.MODEL_CATALOG:
-        base = dict(config.MODEL_CATALOG[family])
-    else:
-        base = dict(config.MODEL_CATALOG["qwen"])
-        base["backend"] = config.MODEL_BACKEND
-        base["required_memory_mb"] = 0
+    base = dict(config.MODEL_CATALOG["evr-chat"])
     base["repo_id"] = clean
+    base["omlx_id"] = clean
     base["family"] = family
+    base["backend"] = "omlx"
+    base["aliases"] = [clean]
+    base["description"] = f"EVR Universe server model '{clean}'"
+    base["required_memory_mb"] = 0
     return base
-
-
-def resolve_local_model_path(choice: str) -> str:
-    """Return a local model directory if weights exist in DeepClaw_Models or HF cache, otherwise the repo ID/choice."""
-    raw = (choice or "").strip()
-    if " -> " in raw:
-        _, right = raw.split(" -> ", 1)
-        right_path = Path(right.strip()).expanduser()
-        if right_path.is_dir():
-            raw = str(right_path)
-    clean = _normalize_model_choice(raw)
-    if not clean:
-        return clean
-    candidate = Path(raw).expanduser()
-    if candidate.is_dir():
-        snapshots = candidate / "snapshots"
-        if snapshots.is_dir():
-            try:
-                snaps = sorted([p for p in snapshots.iterdir() if p.is_dir()])
-                if snaps:
-                    return str(snaps[-1])
-            except OSError:
-                pass
-        return str(candidate)
-    safe_folder = clean.replace("/", "--")
-    local_dir = Path(config.MODELS_DIR).expanduser() / safe_folder
-    if local_dir.is_dir():
-        try:
-            if any(local_dir.iterdir()):
-                return str(local_dir)
-        except OSError:
-            pass
-    return clean
 
 
 def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict[str, Any]:
@@ -97,13 +66,15 @@ def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict
     required = int(resolved.get("required_memory_mb", 0))
     metrics = get_system_metrics()
     available = float(metrics.get("avail_ram_mb", 0.0))
-    backend_module = "mlx_vlm" if selected_backend == "embedded" else "mlx_lm" if selected_backend == "mlx" else None
-    backend_available = backend_module is None or importlib.util.find_spec(backend_module) is not None
+    backend_available = selected_backend in config.VALID_MODEL_BACKENDS
     needed_mb = required + config.RESERVE_RAM_MB if required else 0.0
     enough_memory = available >= needed_mb if required else True
     reasons = []
     if not backend_available:
-        reasons.append(f"backend package '{backend_module}' is not installed")
+        reasons.append(
+            f"backend '{selected_backend}' requires the archived embedded/MLX runtime; "
+            "only EVR Universe ('omlx') is supported"
+        )
     if not enough_memory:
         reasons.append(
             f"insufficient available RAM ({available:.0f} MB free+inactive < {needed_mb:.0f} MB required for {resolved['repo_id']})"
@@ -122,42 +93,17 @@ def check_model_requirements(choice: str, backend: Optional[str] = None) -> Dict
     }
 
 
-def discover_local_models() -> List[Dict[str, Any]]:
-    """Scans local directories (~/Desktop, ~/Desktop/DeepClaw_Models, ~/.cache/huggingface) for downloaded models."""
-    found: List[Dict[str, Any]] = []
-    search_roots = [
-        config.MODELS_DIR,
-        config.DESKTOP_DIR,
-        Path.home() / ".cache" / "huggingface" / "hub",
-    ]
-    seen = set()
-    for root in search_roots:
-        if not root.exists():
-            continue
-        try:
-            for item in root.iterdir():
-                if not item.is_dir() or item.name.startswith("."):
-                    continue
-                low = item.name.lower()
-                if any(k in low for k in ("qwen", "gemma", "deepseek", "gpt-oss", "get-oss", "llama", "mlx")):
-                    resolved = str(item.resolve())
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        found.append({
-                            "name": item.name,
-                            "path": resolved,
-                            "family": detect_model_family(item.name),
-                        })
-        except Exception:
-            continue
-    return found
-
-
 def select_and_tune_model(choice: str, backend: Optional[str] = None, persist: bool = True) -> Dict[str, Any]:
-    """Selects the requested model, updates config, and auto-tunes the runtime environment."""
+    """Selects an EVR model, updates config, and auto-tunes the runtime environment."""
     resolved = resolve_model_choice(choice)
     repo_id = resolved["repo_id"]
-    chosen_backend = (backend or resolved.get("backend") or config.MODEL_BACKEND).lower()
+    catalog_backend = str(resolved.get("backend") or "").lower()
+    if catalog_backend and catalog_backend not in config.VALID_MODEL_BACKENDS:
+        raise ValueError(
+            f"Model '{repo_id}' requires the archived '{catalog_backend}' runtime and cannot be selected. "
+            "Nova-Claw is EVR-native; choose evr/auto, evr/evr-model-a-chat, or evr/evr-model-b-code."
+        )
+    chosen_backend = config.normalize_backend(backend or catalog_backend or config.MODEL_BACKEND)
 
     config.MODEL_BACKEND = chosen_backend
     config.EMBEDDED_MODEL = repo_id
@@ -186,64 +132,14 @@ def download_model_weights(
     additional_flags: Optional[List[str]] = None,
     revision: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Downloads a chosen model (Gemma, Qwen, DeepSeek, gpt-oss / get-oss, or HF repo ID)
-    into ~/Desktop/DeepClaw_Models/<model_name> and auto-tunes the environment.
-    """
-    resolved = resolve_model_choice(choice)
-    repo_id = resolved["repo_id"]
-    revision = revision or os.getenv("NOVA_MODEL_REVISION")
-    if not revision:
-        return {
-            "status": "FAILED",
-            "repo_id": repo_id,
-            "error": "Model downloads require an immutable revision (pass --model-revision or set NOVA_MODEL_REVISION).",
-        }
-    safe_folder = repo_id.replace("/", "--")
-    dest_root = Path(target_dir or config.MODELS_DIR).expanduser()
-    dest_root.mkdir(parents=True, exist_ok=True)
-    dest_path = dest_root / safe_folder
+    """Model downloads are unsupported: EVR Universe serves weights to Nova-Claw."""
+    repo_id = resolve_model_choice(choice)["repo_id"]
+    return {
+        "status": "UNSUPPORTED",
+        "repo_id": repo_id,
+        "error": (
+            "Model downloads are not supported: Nova-Claw is EVR-native and EVR Universe serves the "
+            "weights. Add or start the model in EVR Universe providers.json instead."
+        ),
+    }
 
-    # Allow online download explicitly when user runs the download command
-    os.environ.pop("HF_HUB_OFFLINE", None)
-
-    try:
-        from huggingface_hub import snapshot_download
-        local_dir = snapshot_download(
-            repo_id=repo_id,
-            local_dir=str(dest_path),
-            revision=revision,
-        )
-        tuned = select_and_tune_model(str(local_dir), persist=True)
-        return {
-            "status": "DOWNLOADED",
-            "repo_id": repo_id,
-                "local_path": str(local_dir),
-                "revision": revision,
-            "auto_tuned": tuned,
-        }
-    except ImportError:
-        # Fallback to huggingface-cli or ollama pull if huggingface_hub is not imported
-        cmd = [sys.executable, "-m", "huggingface_hub.commands.huggingface_cli", "download", repo_id, "--revision", revision, "--local-dir", str(dest_path)]
-        if additional_flags:
-            cmd.extend(additional_flags)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-            if proc.returncode == 0:
-                tuned = select_and_tune_model(str(dest_path), persist=True)
-                return {
-                    "status": "DOWNLOADED",
-                    "repo_id": repo_id,
-                    "local_path": str(dest_path),
-                    "revision": revision,
-                    "auto_tuned": tuned,
-                }
-            return {
-                "status": "FAILED",
-                "repo_id": repo_id,
-                "error": (proc.stderr or proc.stdout).strip(),
-            }
-        except Exception as exc:
-            return {"status": "FAILED", "repo_id": repo_id, "error": str(exc)}
-    except Exception as exc:
-        return {"status": "FAILED", "repo_id": repo_id, "error": str(exc)}
