@@ -6,7 +6,7 @@ Ensures autonomous modifications stay inside approved writable roots.
 
 import os
 from pathlib import Path
-from typing import List, Union
+from typing import List, Union, Optional
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -22,7 +22,7 @@ def get_approved_roots() -> List[Path]:
     return [Path(p).resolve() for p in config.WORKSPACE_ROOTS]
 
 
-def register_launch_workspace(path: Union[str, Path]) -> Path | None:
+def register_launch_workspace(path: Union[str, Path]) -> Optional[Path]:
     """Approve an explicit launch directory (e.g. cwd when starting `claw`) unless it is too broad or restricted."""
     target = Path(path).expanduser().resolve()
     home = Path.home().resolve()

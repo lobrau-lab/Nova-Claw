@@ -14,7 +14,7 @@ import re
 import threading
 import sys
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union
 import config
 from core.residency import ModelResidencyManager
 from core.runner import ExecutionGovernor

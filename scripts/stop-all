@@ -1,0 +1,48 @@
+#!/bin/sh
+# Stop Nova-Claw, EVR Universal Server (including evrd / evrd-stage* binaries), and provider workers.
+set -eu
+
+PORT="${EVR_PORT:-8080}"
+
+stop_matching() {
+  label="$1"
+  pattern="$2"
+  if pgrep -f "$pattern" >/dev/null 2>&1; then
+    pkill -TERM -f "$pattern" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 10 ]; do
+      if ! pgrep -f "$pattern" >/dev/null 2>&1; then
+        echo "Stopped $label"
+        return 0
+      fi
+      sleep 0.2
+      i=$((i + 1))
+    done
+    pkill -KILL -f "$pattern" 2>/dev/null || true
+    echo "Stopped $label (forced)"
+  else
+    echo "$label not running"
+  fi
+}
+
+stop_port() {
+  pids="$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
+  if [ -n "$pids" ]; then
+    for pid in $pids; do
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    sleep 0.5
+    pids="$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+      for pid in $pids; do
+        kill -KILL "$pid" 2>/dev/null || true
+      done
+    fi
+    echo "Freed port $PORT"
+  fi
+}
+
+stop_matching "Nova-Claw" "/Users/tk/projects/Nova-Claw/nova\.py"
+stop_matching "EVR Universal Server" "/Users/tk/projects/evr-universe/server/server|\./server/server|evrd-stage[0-9]*|/evrd(\s|$)"
+stop_matching "EVR provider workers" "evr_model_provider\.py|mlx_provider\.py|gguf_provider\.py|engram_provider\.py|evr_provider\.py"
+stop_port
