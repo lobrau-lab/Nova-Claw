@@ -51,14 +51,14 @@ start_evr_universal() {
         EVR_WORKSPACE_ROOT="$PROJECTS_ROOT" \
         nohup "$EVR_BIN" >>"$HOME/.evr/evrd.log" 2>&1 </dev/null &
       i=0
-      while [ "$i" -lt 25 ]; do
+      while [ "$i" -lt 90 ]; do
         if [ -f "$HOME/.evr/auth_token" ]; then
           TOKEN="$(tr -d '\r\n' < "$HOME/.evr/auth_token")"
         fi
         if curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
           break
         fi
-        sleep 0.2
+        sleep 0.5
         i=$((i + 1))
       done
     fi

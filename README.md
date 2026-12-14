@@ -9,24 +9,31 @@ Nova-Claw/
 ├── nova.py                     # Primary CLI entrypoint (status, hud, ask, repl, live, model, jobs, a2a)
 ├── config.py                   # +5% tightened 32 GB UMA thresholds, model catalog, paths, env vars
 ├── scripts/
-│   ├── claw                    # Shell launcher wrapping nova.py
+│   ├── claw                    # Unified launcher (starts EVR server if needed, waits up to 45s, runs pick-launch)
+│   ├── universal               # Foreground EVR Universal Server launcher (`--lan`, `--port`, `--quiet`)
+│   ├── stop-all                # Cleanly stops EVR Universal Server and Nova-Claw processes
 │   ├── install_embedded.sh     # Embedded MLX-VLM installer (--no-deps for Python 3.15 compatibility)
 │   └── install_launchd.py      # Optional macOS LaunchAgent plist generator
 ├── core/
+│   ├── cognitive.py            # WorkingMemory, PerceptionLayer, GoalManager, Planner, WorldModel, AttentionSelector, RewardEvaluator, ReflectionEngine
+│   ├── licensing.py            # Offline Ed25519 commercial licensing (zero telemetry, zero feature gating)
 │   ├── supervisor.py           # P0 Supervisor: UDS Metal lease (FIFO + monotonic TTL) & SqliteWriterActor
-│   ├── residency.py            # ModelResidencyManager: embedded mlx-vlm, mlx-lm, oMLX fallback & probing
-│   ├── model_manager.py        # Model catalog resolution, RAM/dependency guards, local weight lookup & download
+│   ├── residency.py            # ModelResidencyManager: EVR Universe HTTP client & diagnostics
+│   ├── model_manager.py        # Model catalog resolution, RAM/dependency guards & local weight lookup
 │   ├── model_router.py         # Deterministic task-to-model routing (deep_reasoning, structured_tools, low_memory)
+│   ├── model_discovery.py      # Server/model discovery & interactive `choose_universal_model` picker
 │   ├── hud.py                  # Full-screen Mission Control HUD (claw-hud) with 1 Hz telemetry & slash commands
 │   ├── runner.py               # Bounded command execution governor
 │   ├── throttling.py           # Asymptotic unified memory throttling
 │   ├── harness.py              # Model family detection, auto-tuning, and runtime profiles
 │   ├── static_router.py        # Zero-token deterministic shortcuts & Desktop note saving
+│   ├── arbiter.py              # Transactional outbox & epoch-fenced candidate promotion
 │   ├── command_policy.py       # Working-directory and command policy checks
 │   ├── workspace.py            # Approved workspace boundary checks
 │   ├── approval.py             # Mutative tool approval gates
 │   ├── job_store.py            # Persistent agent task & checkpoint store
 │   ├── index_store.py          # Local SQLite FTS5 retrieval index with provenance
+│   ├── self_improve.py         # Closed-loop self-inspection, experience ledger & test-gated self-patching
 │   ├── a2a_protocol.py         # Google A2A / ADK message envelopes & agent card
 │   └── a2a_server.py           # Local A2A JSON-RPC / SSE daemon
 ├── memory/
@@ -53,13 +60,16 @@ Nova-Claw/
 Use the target Python environment to install dependencies and `mlx-vlm` (see [`INSTALL.md`](INSTALL.md) for why `--no-deps` is used on Python 3.15):
 
 ```bash
-cd /Users/tk/Desktop/Nova-Claw
+cd /Users/tk/projects/Nova-Claw
 sh scripts/install_embedded.sh ./venv/bin/python
 ```
 
-### 2. Launcher (`claw`)
+### 2. Launchers (`universal`, `claw`, `stop-all`)
 
-`scripts/claw` wraps `nova.py` using `./venv/bin/python` (or `DEEPCLAW_PYTHON` / `DEEPCLAW_HOME` if set). Symlink or add `scripts/` to your `PATH` to invoke `claw` directly from anywhere.
+- `scripts/universal` starts the EVR Universal Server (`127.0.0.1:8080`, or `--lan` for LAN binding) with live `[LLM]` activity logging and quality gates enabled.
+- `scripts/claw` auto-starts the EVR Universal Server if needed (waiting up to 45 seconds for the native model load), then launches `nova.py pick-launch repl`.
+- `scripts/stop-all` cleanly stops both EVR Universal Server and Nova-Claw processes.
+- Symlink these into `/opt/homebrew/bin` (or add `scripts/` to `PATH`) to invoke `universal`, `claw`, and `stop-all` from anywhere.
 
 ### 3. Optional Always-On LaunchAgent
 
@@ -157,32 +167,39 @@ Inside `nova.py hud` (supports Up/Down command history with draft preservation a
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `NOVA_MODEL_BACKEND` | `embedded` | Primary inference backend (`embedded`, `omlx`, `mlx`, `ollama`) |
-| `NOVA_MODEL` | `mlx-community/Qwen3.5-35B-A3B-4bit` | Default model repo ID or local path |
+| `NOVA_MODEL_BACKEND` | `omlx` | Primary inference backend (`omlx` pointed at EVR Universal Server) |
+| `NOVA_MODEL` | `evr/auto` | Default model ID or server-advertised model ID |
 | `NOVA_MODEL_ROUTING` | `auto` | Task-based model routing (`auto` or `manual`) |
-| `NOVA_MODELS_DIR` | `~/Desktop/DeepClaw_Models` | Local model weights directory |
-| `OMLX_URL` | `http://127.0.0.1:8000` | oMLX server base URL |
-| `OMLX_API_KEY` | `~/.omlx/settings.json` (`auth.api_key`) | Bearer token for oMLX (env var takes precedence) |
+| `NOVA_MODELS_DIR` | `/Users/tk/projects/models` | Local model weights directory |
+| `OMLX_URL` | `http://127.0.0.1:8080` | EVR Universal Server base URL |
+| `OMLX_API_KEY` | `~/.evr/auth_token` | Bearer token for EVR Universe (env var takes precedence) |
+| `EVR_URL` | `http://127.0.0.1:8080` | Launcher target URL for `scripts/claw` |
 | `NOVA_METAL_LEASE_WAIT_SECONDS` | `5.0` | Max seconds to wait for an active Metal lease |
 | `NOVA_ENABLE_OFFLINE_FALLBACK` | `0` | Enable deterministic offline action fallback when model inference fails |
 | `NOVA_COMPACTOR_ROOTS` | `""` | Colon-separated workspace directories opted in for background compaction |
 | `NOVA_MAX_AGENT_STEPS` | `95` | Max agent loop steps before checkpointing and pausing |
 | `NOVA_COMMAND_TIMEOUT_SECONDS` | `114` | Default shell command timeout (max `1800`) |
 
+## Licensing & Privacy
+
+- **Privacy ([`PRIVACY.md`](PRIVACY.md)):** 100% local-first execution with zero telemetry or cloud reporting.
+- **Commercial Licensing ([`MACOS_PACKAGING.md`](MACOS_PACKAGING.md)):** Offline Ed25519 license verification via `core/licensing.py` and `/license` in `claw-hud`, with zero feature gating.
+
 ## Testing & Verification
 
 Run the unit and acceptance suites from the repository root:
 
 ```bash
-cd /Users/tk/Desktop/Nova-Claw
+cd /Users/tk/projects/Nova-Claw
 
-# All non-supervisor unit test modules
+# Core unit test modules
 venv/bin/python -m unittest \
-  test_a2a_server test_approval test_command_policy test_computer_control \
-  test_config_import test_embedded_backend test_execution_safety \
-  test_index_store test_job_store test_launchd test_local_dev_suite \
-  test_memory_compactor test_memory_manager test_model_router test_nova_cli \
-  test_omlx_backend test_research_storage test_tool_contracts test_voice_and_models
+  test_a2a_server test_approval test_arbiter test_cognitive test_command_policy \
+  test_computer_control test_config_import test_evr_migration test_evr_provider \
+  test_execution_safety test_index_store test_job_store test_launchd test_licensing \
+  test_local_dev_suite test_memory_compactor test_memory_manager test_model_router \
+  test_nova_cli test_omlx_backend test_onboard_and_obsidian test_research_storage \
+  test_tool_contracts test_upgrades test_voice_and_models
 
 # Acceptance suite (12 checks)
 venv/bin/python test_nova.py

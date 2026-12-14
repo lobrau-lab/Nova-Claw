@@ -44,6 +44,16 @@ from skills.obsidian_brain import (
 )
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
 from core.permissions import PermissionStore
+from core.cognitive import (
+    AttentionSelector,
+    GoalManager,
+    PerceptionLayer,
+    Planner,
+    ReflectionEngine,
+    RewardEvaluator,
+    WorkingMemory,
+    WorldModel,
+)
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -100,6 +110,15 @@ class NovaVoiceAssistant:
         self.history: List[Dict[str, Any]] = []
         self.last_stats: Dict[str, Any] = {}
         self.last_a2a_envelope: Dict[str, Any] = {}
+        self.last_evaluation: Dict[str, Any] = {}
+        self.working_memory = WorkingMemory()
+        self.perception = PerceptionLayer()
+        self.goal_manager = GoalManager()
+        self.planner = Planner()
+        self.world_model = WorldModel()
+        self.attention = AttentionSelector()
+        self.evaluator = RewardEvaluator()
+        self.reflection = ReflectionEngine(memory_store=self.memory)
 
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
         self._register_default_skills()
@@ -846,6 +865,15 @@ class NovaVoiceAssistant:
             "report explicit task states, and ground all claims in observable tool outputs."
         )
         system_prompt, profile = build_system_prompt(base_prompt, self.residency.model_name)
+        turn_started_at = time.time()
+        tool_calls_count = 0
+        tool_errors_count = 0
+        input_obs = self.perception.ingest_input(user_text or "resume", modality="voice" if voice_output else "text")
+        active_goal = self.goal_manager.set_goal(user_text or (resume_task_id or "task"))
+        active_plan = self.planner.create_plan(user_text or (resume_task_id or "task"))
+        self.working_memory.set("active_goal", active_goal.description, salience=1.0)
+        self.working_memory.set("active_plan", active_plan.summary(), salience=0.9)
+        self.working_memory.add_observation(input_obs)
         task_store = self.governor.store
         if resume_task_id:
             task = task_store.get_job(resume_task_id)
@@ -1019,6 +1047,15 @@ class NovaVoiceAssistant:
                 else:
                     tool_res = self.registry.execute(fn_name, fn_args, observer=self.memory.record_harness_trace)
 
+                tool_calls_count += 1
+                obs = self.perception.process_tool_output(fn_name, fn_args, str(tool_res))
+                if obs.is_error:
+                    tool_errors_count += 1
+                self.working_memory.add_observation(obs)
+                pred = self.world_model.predict_effect(fn_name, fn_args)
+                self.world_model.reconcile(pred, obs)
+                active_plan.advance(success=not obs.is_error)
+
                 self.memory.record_trace(
                     prompt=user_text,
                     completion=msg.get("content") or json.dumps({"tool": fn_name, "arguments": fn_args}),
@@ -1046,6 +1083,22 @@ class NovaVoiceAssistant:
         if task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)
+
+        active_plan.finalize(success=task_completed)
+        self.goal_manager.complete_goal(active_goal.goal_id, success=task_completed)
+        eval_res = self.evaluator.evaluate_turn(
+            completed=task_completed,
+            tool_calls=tool_calls_count,
+            tool_errors=tool_errors_count,
+            duration_sec=time.time() - turn_started_at,
+        )
+        self.last_evaluation = eval_res.to_dict()
+        self.reflection.reflect(
+            goal=active_goal,
+            plan=active_plan,
+            evaluation=eval_res,
+            world_model=self.world_model,
+        )
 
         final_status = "COMPLETE" if task_completed else "PAUSED"
         if hasattr(self, "last_a2a_envelope"):
