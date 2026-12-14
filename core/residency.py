@@ -335,17 +335,20 @@ class ModelResidencyManager:
             )
 
         usage = result.get("usage") or {}
+        elapsed = max(0.001, time.time() - started)
+        eval_count = int(usage.get("completion_tokens") or 0)
+        tok_per_sec = round(eval_count / elapsed, 1) if eval_count > 0 else 0.0
         return {
             "message": {
                 "role": message.get("role", "assistant"),
                 "content": content,
                 "tool_calls": tool_calls,
             },
-            "eval_count": usage.get("completion_tokens", 0),
-            "prompt_tokens": usage.get("prompt_tokens", 0),
-            "cached_tokens": usage.get("prompt_tokens_details", {}).get("cached_tokens", 0),
-            "tokens_per_sec": 0.0,
-            "duration_sec": round(time.time() - started, 2),
+            "eval_count": eval_count,
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "cached_tokens": int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
+            "tokens_per_sec": tok_per_sec,
+            "duration_sec": round(elapsed, 2),
         }
 
     def _extract_tool_calls(self, text: str) -> List[Dict[str, Any]]:

@@ -45,6 +45,7 @@ start_evr_universal() {
     if ! curl -sf ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$EVR_URL/v1/models" >/dev/null 2>&1; then
       mkdir -p "$HOME/.evr"
       EVR_MODEL_PATH="$EVR_MODEL" \
+        EVR_LAZY_LOAD="${EVR_LAZY_LOAD:-1}" \
         EVR_PROVIDERS_FILE="$PROVIDERS" \
         EVR_DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr/auto}" \
         EVR_RESIDENCY_BUDGET_MB="$EVR_BUDGET" \

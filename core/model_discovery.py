@@ -133,6 +133,23 @@ def recommend_best_model(
     }
 
 
+def _model_picker_rank_and_tag(model_id: str) -> tuple[int, str]:
+    low = model_id.lower()
+    if "qwen3.5" in low:
+        return (0, "MLX · recommended")
+    if low.startswith("mlx-community/") or low.startswith("omlx/"):
+        return (1, "MLX")
+    if low.startswith("llamacpp/") or low.startswith("ollama/"):
+        return (2, "GGUF")
+    if low == "evr/auto":
+        return (3, "EVR auto · experimental")
+    if low == "evr-local" or low.startswith("evr/"):
+        return (4, "EVR native · experimental")
+    if "engram" in low:
+        return (5, "Engram agent")
+    return (6, "provider")
+
+
 def choose_universal_model(evr_url: Optional[str] = None) -> Optional[str]:
     """List models from the EVR Universal Server and let the user pick one interactively."""
     prev_url = config.OMLX_URL
@@ -147,9 +164,14 @@ def choose_universal_model(evr_url: Optional[str] = None) -> Optional[str]:
         print(f"No models found at EVR Universal Server ({(evr_url or prev_url).rstrip('/')}).")
         return None
 
-    preferred = os.getenv("NOVA_MODEL") or config.DEFAULT_MODEL or "evr/auto"
+    models.sort(key=lambda e: (_model_picker_rank_and_tag(e["id"])[0], e["id"].lower()))
     ids = [m["id"] for m in models]
-    default_id = preferred if preferred in ids else ("evr/auto" if "evr/auto" in ids else ids[0])
+
+    preferred = os.getenv("NOVA_MODEL") or config.DEFAULT_MODEL or ""
+    if preferred and preferred in ids and not preferred.startswith("evr"):
+        default_id = preferred
+    else:
+        default_id = ids[0]
 
     if not os.isatty(0) or len(models) == 1:
         return default_id
@@ -157,8 +179,9 @@ def choose_universal_model(evr_url: Optional[str] = None) -> Optional[str]:
     print(f"\nEVR Universal Server models ({(evr_url or prev_url).rstrip('/')}):")
     for idx, entry in enumerate(models, 1):
         mid = entry["id"]
+        _, tag = _model_picker_rank_and_tag(mid)
         mark = "*" if mid == default_id else " "
-        print(f"  {mark} [{idx}] {mid} [{entry.get('owned_by', 'server')}]")
+        print(f"  {mark} [{idx}] {mid}  ({tag})")
 
     try:
         choice = input(f"Select model [1-{len(models)} or id, Enter for {default_id}]: ").strip()
