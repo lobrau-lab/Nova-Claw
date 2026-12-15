@@ -21,6 +21,8 @@ from core.runner import ExecutionGovernor
 from core.workspace import validate_workspace_path, is_path_in_approved_workspace
 from core.harness import build_system_prompt, auto_tune_environment
 from core.static_router import StaticDecisionRouter, save_note_to_desktop
+from core.tool_contracts import ToolContext
+from core.tool_loader import build_capability_registry
 from core.a2a_protocol import (
     build_agent_card,
     format_user_to_agent_message,
@@ -95,6 +97,7 @@ class NovaVoiceAssistant:
         self.memory_manager = MemoryManager(self.memory)
         self.controller = ComputerController()
         self.static_router = StaticDecisionRouter()
+        self.capabilities = build_capability_registry()
         self.registry = SkillRegistry()
         self.author = SkillAuthor(registry=self.registry, store=self.memory)
         self.stt = LocalSpeechRecognizer(
@@ -126,9 +129,29 @@ class NovaVoiceAssistant:
         self.codebase_assessor = CodebaseAssessor()
         self.last_intent_assessment: Optional[Dict[str, Any]] = None
         self._active_advisory_risk_flags: List[str] = []
-
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
         self._register_default_skills()
+
+    def _ensure_cognitive_components(self) -> None:
+        """Keep lightweight recovery/test fixtures compatible with the full runtime."""
+        if not hasattr(self, "working_memory"):
+            self.working_memory = WorkingMemory()
+        if not hasattr(self, "goal_manager"):
+            self.goal_manager = GoalManager()
+        if not hasattr(self, "planner"):
+            self.planner = Planner()
+        if not hasattr(self, "world_model"):
+            self.world_model = WorldModel()
+        if not hasattr(self, "attention"):
+            self.attention = AttentionSelector()
+        if not hasattr(self, "evaluator"):
+            self.evaluator = RewardEvaluator()
+        if not hasattr(self, "reflection"):
+            self.reflection = ReflectionEngine(memory_store=self.memory)
+        if not hasattr(self, "todos"):
+            self.todos = TodoManager()
+        if not hasattr(self, "codebase_assessor"):
+            self.codebase_assessor = CodebaseAssessor()
 
     def reset_history(self) -> None:
         self.history = []
@@ -596,10 +619,43 @@ class NovaVoiceAssistant:
             },
             self._handle_manage_todos,
         ))
+        self._register_capability_skills()
         index_store = IndexStore()
         for definition in self.registry.list_definitions():
             function = definition["function"]
             index_store.index_tool(function["name"], function.get("description", ""), function.get("parameters", {}))
+
+    def _register_capability_skills(self) -> None:
+        """Expose only reviewed capability adapters through the existing tool registry."""
+        for spec in self.capabilities.list_specs():
+            if self.registry.get(spec.name) is not None:
+                continue
+
+            def execute_capability(_name=spec.name, **args: Any) -> str:
+                roots = [str(path.resolve()) for path in config.WORKSPACE_ROOTS]
+                roots.extend([
+                    str((Path.home() / "Library" / "Application Support" / "VRChat").resolve()),
+                    str((Path.home() / "AppData" / "LocalLow" / "VRChat").resolve()),
+                ])
+                result = self.capabilities.execute(
+                    _name,
+                    args,
+                    ToolContext(
+                        platform=sys.platform,
+                        approve=self._approve_external_action,
+                        metadata={"allowed_roots": roots},
+                    ),
+                )
+                if not result.ok:
+                    return f"Error: {result.error}"
+                return json.dumps(result.value, ensure_ascii=False, default=str)
+
+            self.registry.register(Skill(
+                name=spec.name,
+                description=spec.description,
+                parameters=spec.input_schema,
+                handler=execute_capability,
+            ))
 
     def _approve_mac_action(self, action: str, details: str = "") -> bool:
         return self.allow_mac_control and self.approval_gate.approve(action, details)
@@ -1212,6 +1268,10 @@ class NovaVoiceAssistant:
         turn_started_at = time.time()
         tool_calls_count = 0
         tool_errors_count = 0
+        self._ensure_cognitive_components()
+        # Keep lightweight test/resume fixtures usable when constructed without __init__.
+        if not hasattr(self, "perception"):
+            self.perception = PerceptionLayer()
         input_obs = self.perception.ingest_input(user_text or "resume", modality="voice" if voice_output else "text")
         assessment = route_specialist(user_text or "")
         self.last_intent_assessment = {

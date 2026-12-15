@@ -7,11 +7,19 @@ system/model queries into zero-token Python if/elif/else branches before LLM inf
 
 import os
 import re
+import ast
 import json
 import time
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Callable
 import config
+from core.rules import (
+    RuleValidationError,
+    legacy_rule_to_schema,
+    validate_rule,
+    validate_rule_set,
+)
 
 
 DEFAULT_RULES: List[Dict[str, Any]] = [
@@ -70,18 +78,38 @@ def save_note_to_desktop(
     content: str,
     subfolder: str = "",
     extension: str = ".md",
+    overwrite: bool = False,
 ) -> Path:
     """
     Built-in deterministic helper: always creates/uses the Desktop storage folder
     (~/Desktop/DeepClaw_Notes) when creating notes or saving text.
     """
+    if subfolder:
+        relative = Path(subfolder)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("note subfolder must stay under Desktop storage")
     folder = config.ensure_desktop_storage_dir(subfolder=subfolder)
     clean_title = re.sub(r"[^a-zA-Z0-9._-]+", "_", title.strip()).strip("_") or f"note_{int(time.time())}"
     ext = extension if extension.startswith(".") else f".{extension}"
     if not clean_title.endswith((".md", ".txt", ".json", ".log")):
         clean_title += ext
     target = folder / clean_title
-    target.write_text(content, encoding="utf-8")
+    if target.exists() and not overwrite:
+        if title.strip():
+            raise FileExistsError(f"note already exists: {target}")
+        target = folder / f"{target.stem}_{time.time_ns()}{target.suffix}"
+    encoded = content.encode("utf-8")
+    with tempfile.NamedTemporaryFile("wb", dir=folder, prefix=f".{target.name}.", delete=False) as handle:
+        temp_path = Path(handle.name)
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"note already exists: {target}")
+        os.replace(temp_path, target)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return target
 
 
@@ -101,15 +129,13 @@ class StaticDecisionRouter:
     def _load_persisted_rules(self) -> None:
         if not self.rules_path.is_file():
             return
-        try:
-            loaded = json.loads(self.rules_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                existing_ids = {r["rule_id"] for r in self.rules}
-                for item in loaded:
-                    if isinstance(item, dict) and item.get("rule_id") not in existing_ids:
-                        self.rules.append(item)
-        except Exception:
-            pass
+        loaded = json.loads(self.rules_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise RuleValidationError("persisted rules must be a JSON array")
+        normalized = [item if "conditions" in item else legacy_rule_to_schema(item) for item in loaded]
+        validated = validate_rule_set(normalized)
+        existing_ids = {r["rule_id"] for r in self.rules}
+        self.rules.extend(item for item in validated if item["rule_id"] not in existing_ids)
 
     def add_decision_rule(
         self,
@@ -122,8 +148,19 @@ class StaticDecisionRouter:
     ) -> Dict[str, Any]:
         rule = {
             "rule_id": rule_id,
+            "version": 1,
+            "enabled": True,
+            "priority": 0,
             "category": category,
             "description": explanation,
+            "conditions": [{"matcher": "exact_phrase", "value": k.lower().strip()} for k in keywords if k.strip()],
+            "action": {
+                "type": "static_response",
+                "parameters": {"value": value, "standard": standard, "response": explanation},
+            },
+            "risk_tier": "read",
+            "requires_approval": False,
+            "explanation": explanation,
             "keywords": [k.lower().strip() for k in keywords if k.strip()],
             "static_decision": {
                 "value": value,
@@ -131,12 +168,12 @@ class StaticDecisionRouter:
                 "explanation": explanation,
             },
         }
+        validate_rule(rule)
         self.rules = [r for r in self.rules if r.get("rule_id") != rule_id] + [rule]
-        try:
-            self.rules_path.parent.mkdir(parents=True, exist_ok=True)
-            self.rules_path.write_text(json.dumps(self.rules, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        self.rules_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.rules_path.with_name(f".{self.rules_path.name}.tmp")
+        temp_path.write_text(json.dumps(self.rules, indent=2) + "\n", encoding="utf-8")
+        os.replace(temp_path, self.rules_path)
         return rule
 
     @staticmethod
@@ -193,20 +230,36 @@ class StaticDecisionRouter:
             expr = calc_match.group(1).strip()
             if re.fullmatch(r"[0-9+\-*/().%\s]{1,64}", expr):
                 try:
-                    val = eval(expr, {"__builtins__": {}}, {})
+                    val = _safe_calculate(expr)
                     return self._record_hit(raw, f"{expr} = {val}", rule_id="static_math_helper")
                 except Exception:
                     pass
 
         # Branch 4: Registered Static Decision Rules
-        for rule in self.rules:
+        matches = []
+        for raw_rule in self.rules:
+            rule = raw_rule if "conditions" in raw_rule else legacy_rule_to_schema(raw_rule)
+            if not rule.get("enabled", True):
+                continue
             if category and rule.get("category") != category:
                 continue
-            keywords = rule.get("keywords", [])
-            if any(kw in norm for kw in keywords):
-                dec = rule["static_decision"]
-                resp = f"[{dec.get('standard', 'Locked Rule')}] {dec['explanation']} (Value: {dec['value']})"
-                return self._record_hit(raw, resp, rule_id=rule["rule_id"])
+            if all(_condition_matches(condition, norm, category) for condition in rule.get("conditions", [])):
+                matches.append(rule)
+        if matches:
+            matches.sort(key=lambda item: (-item.get("priority", 0), item["rule_id"]))
+            top_priority = matches[0].get("priority", 0)
+            top = [item for item in matches if item.get("priority", 0) == top_priority]
+            if len(top) > 1:
+                return {
+                    "matched": False,
+                    "conflict": [item["rule_id"] for item in top],
+                    "tokens_saved": 0,
+                    "response": "Conflicting static rules; escalating for clarification.",
+                }
+            rule = matches[0]
+            params = rule["action"].get("parameters", {})
+            resp = f"[{params.get('standard', 'Locked Rule')}] {params.get('response', rule['explanation'])} (Value: {params.get('value')})"
+            return self._record_hit(raw, resp, rule_id=rule["rule_id"])
 
         return {"matched": False, "tokens_saved": 0, "response": ""}
 
@@ -222,3 +275,54 @@ class StaticDecisionRouter:
             "tokens_saved": est_saved,
             "response": response,
         }
+
+
+def _condition_matches(condition: Dict[str, Any], normalized: str, category: Optional[str]) -> bool:
+    matcher = condition.get("matcher")
+    value = str(condition.get("value", "")).lower().strip()
+    if matcher == "exact_phrase":
+        return re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", normalized) is not None
+    if matcher == "word":
+        return re.search(r"\b" + re.escape(value) + r"\b", normalized) is not None
+    if matcher == "regex":
+        return re.search(value, normalized) is not None
+    if matcher == "prefix":
+        return normalized.startswith(value)
+    if matcher == "category":
+        return category == value
+    return False
+
+
+def _safe_calculate(expression: str) -> int | float:
+    tree = ast.parse(expression, mode="eval")
+    def visit(node: ast.AST) -> int | float:
+        if isinstance(node, ast.Expression):
+            return visit(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = visit(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow, ast.FloorDiv)):
+            left, right = visit(node.left), visit(node.right)
+            if isinstance(node.op, ast.Pow) and right > 100:
+                raise ValueError("exponent is too large")
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return left / right
+            if isinstance(node.op, ast.Mod):
+                return left % right
+            if isinstance(node.op, ast.FloorDiv):
+                return left // right
+            return left ** right
+        raise ValueError("unsupported calculator expression")
+
+    result = visit(tree)
+    if not isinstance(result, (int, float)) or abs(result) > 10**100:
+        raise ValueError("calculator result is out of bounds")
+    return result

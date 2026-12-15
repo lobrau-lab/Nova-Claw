@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": [
+      "rule_id",
+      "version",
+      "enabled",
+      "priority",
+      "category",
+      "conditions",
+      "action",
+      "risk_tier",
+      "requires_approval",
+      "explanation"
+    ],
+    "additionalProperties": true,
+    "properties": {
+      "rule_id": {"type": "string", "minLength": 1},
+      "version": {"type": "integer", "minimum": 1},
+      "enabled": {"type": "boolean"},
+      "priority": {"type": "integer"},
+      "category": {"type": "string", "minLength": 1},
+      "conditions": {"type": "array"},
+      "action": {"type": "object"},
+      "risk_tier": {
+        "type": "string",
+        "enum": ["read", "write", "external", "destructive", "privileged"]
+      },
+      "requires_approval": {"type": "boolean"},
+      "explanation": {"type": "string", "minLength": 1}
+    }
+  }
+}
