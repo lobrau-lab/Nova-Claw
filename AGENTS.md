@@ -20,11 +20,12 @@ Nova-Claw is a local, auto-tuned Apple Silicon (M5, 32GB Unified Memory) autonom
 - **Always use the Desktop folder for notes and saved text:** Whenever creating notes, saving text snippets, writing summaries, or storing general artifacts without an explicit repository file target, Nova-Claw **must** create and use a dedicated folder on the user's Desktop (`~/Desktop/DeepClaw_Notes`, configurable via `NOVA_DESKTOP_STORAGE_DIR`) using the `save_note` tool or `write_file`.
 - Organize multi-file notes or project exports into named subfolders inside `~/Desktop/DeepClaw_Notes/<topic>/`.
 
-## Static Decision Router & Built-in Helpers (Compute Saving)
+## Static Decision Router, Capabilities & Safe Integration Plan
 
-- Before invoking LLM inference, `core/static_router.py` (`StaticDecisionRouter`) evaluates deterministic `if`/`elif`/`else` conditions and built-in helpers:
+- Before invoking LLM inference, `core/static_router.py` (`StaticDecisionRouter`) evaluates deterministic rules and built-in helpers:
   - Instant zero-token responses for greetings, status pings, locked studio specs (LTX-2 50fps / SMPTE 24fps, -14 LUFS / -1.0 dBFS audio ceiling, UMA memory budgets), quick arithmetic (`calc: ...`), and direct Desktop note creation (`save note: ...`).
-  - New unchanging project decisions can be locked into persistent static `if` rules via the `manage_static_rules` tool so the model never wastes compute re-inferring settled facts.
+  - New unchanging project decisions can be locked into persistent static rules via `manage_static_rules` so the model never wastes compute re-inferring settled facts.
+- **Authoritative Integration Runbook:** Follow [`tasks/safe_integration_plan.md`](tasks/safe_integration_plan.md) for all rule-schema validation, static-router hardening, capability registry/adapter contracts, background service lifecycles, shadow-mode rollout, and safe quarantine/onboarding of `/Users/tk/Documents/py` scripts (never import or execute `/Users/tk/Documents/py` directly).
 
 ## Research Reports (Mandatory)
 
