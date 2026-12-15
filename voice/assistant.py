@@ -65,6 +65,7 @@ from core.cognitive import (
     WorldModel,
 )
 from core.intent_orchestrator import CodebaseAssessor, TodoManager, route_specialist
+from core.macos_lookup import MacOSDictionaryLookup
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -1409,6 +1410,56 @@ class NovaVoiceAssistant:
                     self.tts.speak(final_content)
                 return final_content
 
+            lookup_force_llm = False
+            if low_cmd == "/lookup" or low_cmd.startswith("/lookup "):
+                mac_lookup = getattr(self, "macos_lookup", None)
+                if mac_lookup is None:
+                    mac_lookup = MacOSDictionaryLookup()
+                    self.macos_lookup = mac_lookup
+                rest = stripped_cmd[7:].strip()
+                low_rest = rest.lower()
+                if not rest or low_rest in ("help", "-h", "--help"):
+                    final_content = (
+                        "macOS Dictionary / Thesaurus / Wikipedia Lookup (`/lookup`):\n"
+                        "  /lookup <text>          — Look up in macOS Dictionary.app + Thesaurus + Wikipedia, then have the LLM analyze & upgrade it\n"
+                        "  /lookup raw <text>      — Return the raw 0-token Dictionary + Thesaurus + Wikipedia reference card\n"
+                        "  /lookup passive on|off  — Toggle automatic offline Dictionary+Thesaurus glossing on regular LLM turns\n"
+                        "  /lookup passive status  — Check whether passive lookup enrichment is enabled"
+                    )
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "macos_lookup"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest in ("passive on", "passive off", "passive status", "passive"):
+                    if low_rest == "passive on":
+                        mac_lookup.passive_enabled = True
+                    elif low_rest == "passive off":
+                        mac_lookup.passive_enabled = False
+                    state = "ON" if mac_lookup.passive_enabled else "OFF"
+                    final_content = f"Passive macOS Dictionary/Thesaurus lookup enrichment is **{state}** (offline CoreServices, <10ms)."
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "macos_lookup"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest.startswith("raw "):
+                    raw_query = rest[4:].strip()
+                    res = mac_lookup.lookup(raw_query, include_wiki=True)
+                    final_content = mac_lookup.format_card(res)
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "macos_lookup_raw"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                # Active `/lookup <input>`: ground in macOS Dictionary + Thesaurus + Wikipedia and hand to LLM
+                res = mac_lookup.lookup(rest, include_wiki=True)
+                user_text = mac_lookup.build_llm_enrichment_prompt(rest, res)
+                lookup_force_llm = True
+
             if low_cmd == "/cascade" or low_cmd.startswith("/cascade "):
                 sem_casc = getattr(self, "semantic_cascade", None) or SemanticMemoizationCascade()
                 self.semantic_cascade = sem_casc
@@ -1494,7 +1545,7 @@ class NovaVoiceAssistant:
                 duel_oneshot = True
 
             duel_turn = bool((duel_mgr is not None and duel_mgr.active) or duel_oneshot)
-            force_llm = bool(getattr(self, "_duel_force_llm", False))
+            force_llm = bool(getattr(self, "_duel_force_llm", False)) or lookup_force_llm
 
             if not force_llm and self._is_casual_request(user_text):
                 t0_cas = time.perf_counter()
@@ -1703,6 +1754,16 @@ class NovaVoiceAssistant:
             )
             if skill_hints:
                 user_payload += "\n[Autonomous Skill Hints (no '/' needed): " + "; ".join(skill_hints) + "]"
+            mac_lookup = getattr(self, "macos_lookup", None)
+            if (
+                not is_compact_evr
+                and not (locals().get("lookup_force_llm", False))
+                and mac_lookup is not None
+                and mac_lookup.passive_enabled
+            ):
+                passive_gloss = mac_lookup.build_passive_gloss(user_text)
+                if passive_gloss:
+                    user_payload += "\n\n" + passive_gloss
             messages = [{"role": "system", "content": system_prompt}] + list(self.history) + [
                 {"role": "user", "content": user_payload}
             ]
