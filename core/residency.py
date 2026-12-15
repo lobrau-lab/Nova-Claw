@@ -17,7 +17,7 @@ import gc
 from contextlib import nullcontext
 import urllib.error
 import urllib.request
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple, Callable
 import config
 
 
@@ -113,11 +113,13 @@ class ModelResidencyManager:
         tools: Optional[List[Dict[str, Any]]] = None,
         max_tokens: int = 1024,
         temperature: float = 0.3,
+        stream: bool = False,
+        on_token: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
-        """Execute inference through EVR Universe with tool-call parsing."""
+        """Execute inference through EVR Universe with tool-call parsing and optional SSE streaming."""
         if self.backend != "omlx":
             raise RuntimeError(self._last_load_error or "Nova-Claw requires EVR Universe")
-        return self._chat_omlx(messages, tools, max_tokens, temperature)
+        return self._chat_omlx(messages, tools, max_tokens, temperature, stream=stream, on_token=on_token)
 
     @staticmethod
     def _resolve_omlx_api_key() -> str:
@@ -242,14 +244,87 @@ class ModelResidencyManager:
                 "detail": "EVR Universe returned an invalid response",
             }
 
+    @staticmethod
+    def _consume_sse_stream(
+        response: Any,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Consume an OpenAI-compatible SSE stream, emitting text tokens live while assembling delta.tool_calls."""
+        content_parts: List[str] = []
+        tool_slots: Dict[int, Dict[str, str]] = {}
+        usage: Dict[str, Any] = {}
+        role = "assistant"
+        for raw_line in response:
+            line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, (bytes, bytearray)) else str(raw_line).strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
+            choices = chunk.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            delta = choices[0].get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
+            if delta.get("role"):
+                role = str(delta["role"])
+            piece = delta.get("content")
+            if piece:
+                text_piece = str(piece)
+                content_parts.append(text_piece)
+                if on_token is not None:
+                    on_token(text_piece)
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                idx = int(tc.get("index", 0))
+                slot = tool_slots.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] = str(fn["name"])
+                if fn.get("arguments"):
+                    slot["arguments"] += str(fn["arguments"])
+
+        assembled_calls = [
+            {
+                "id": slot["id"] or f"call_{idx}",
+                "type": "function",
+                "function": {"name": slot["name"], "arguments": slot["arguments"] or "{}"},
+            }
+            for idx, slot in sorted(tool_slots.items())
+            if slot["name"]
+        ]
+        return {
+            "choices": [{
+                "message": {
+                    "role": role,
+                    "content": "".join(content_parts),
+                    **({"tool_calls": assembled_calls} if assembled_calls else {}),
+                }
+            }],
+            "usage": usage,
+        }
+
     def _chat_omlx(
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]],
         max_tokens: int,
         temperature: float,
+        stream: bool = False,
+        on_token: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """Call EVR Universe without exposing its API key to prompts, logs, or traces."""
+        want_stream = bool(stream or on_token is not None)
         payload: Dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
@@ -257,6 +332,8 @@ class ModelResidencyManager:
             "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        if want_stream:
+            payload["stream"] = True
         if tools:
             payload["tools"] = tools
 
@@ -274,7 +351,20 @@ class ModelResidencyManager:
         req_timeout = int(os.getenv("NOVA_OMLX_TIMEOUT", "300"))
         try:
             with urllib.request.urlopen(request, timeout=req_timeout) as response:
-                result = json.loads(response.read().decode("utf-8"))
+                ctype = str(getattr(response, "headers", {}).get("Content-Type", "") or "").lower()
+                if want_stream and "text/event-stream" in ctype:
+                    result = self._consume_sse_stream(response, on_token=on_token)
+                else:
+                    raw_body = response.read().decode("utf-8")
+                    if want_stream and raw_body.lstrip().startswith("data:"):
+                        result = self._consume_sse_stream(raw_body.splitlines(), on_token=on_token)
+                    else:
+                        result = json.loads(raw_body)
+                        if on_token is not None and isinstance(result, dict):
+                            ch = (result.get("choices") or [{}])[0]
+                            msg_obj = ch.get("message") if isinstance(ch, dict) else {}
+                            if isinstance(msg_obj, dict) and msg_obj.get("content") and not msg_obj.get("tool_calls"):
+                                on_token(str(msg_obj["content"]))
         except urllib.error.HTTPError as exc:
             raw_detail = exc.read().decode("utf-8", errors="replace")[:1000]
             detail = self._sanitize_omlx_detail(raw_detail, api_key)

@@ -56,6 +56,7 @@ from core.cognitive import (
     WorkingMemory,
     WorldModel,
 )
+from core.intent_orchestrator import CodebaseAssessor, TodoManager, route_specialist
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -121,6 +122,10 @@ class NovaVoiceAssistant:
         self.attention = AttentionSelector()
         self.evaluator = RewardEvaluator()
         self.reflection = ReflectionEngine(memory_store=self.memory)
+        self.todos = TodoManager()
+        self.codebase_assessor = CodebaseAssessor()
+        self.last_intent_assessment: Optional[Dict[str, Any]] = None
+        self._active_advisory_risk_flags: List[str] = []
 
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
         self._register_default_skills()
@@ -541,6 +546,35 @@ class NovaVoiceAssistant:
             },
             self._handle_delegate_subtask,
         ))
+        self.registry.register(Skill(
+            "assess_codebase",
+            "Inspects a workspace directory (<2ms) for git, linters, formatters, type configs, tests, and CI maturity.",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace directory to assess (default '.')"},
+                },
+                "additionalProperties": False,
+            },
+            self._handle_assess_codebase,
+        ))
+        self.registry.register(Skill(
+            "manage_todos",
+            "Track multi-step tasks in the current session (add, update status, list, or stats).",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "update", "list", "stats"]},
+                    "content": {"type": "string", "description": "Todo description (required for action='add')"},
+                    "priority": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "todo_id": {"type": "integer", "description": "Todo ID (required for action='update')"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "canceled"]},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            self._handle_manage_todos,
+        ))
         index_store = IndexStore()
         for definition in self.registry.list_definitions():
             function = definition["function"]
@@ -569,6 +603,9 @@ class NovaVoiceAssistant:
         initiator: str = "nova",
     ) -> Any:
         from core.supervisor import get_active_supervisor
+        advisory_flags = list(getattr(self, "_active_advisory_risk_flags", []) or [])
+        if advisory_flags:
+            payload = {**payload, "advisory_risk_flags": advisory_flags}
         sup = get_active_supervisor()
         if sup is None or not hasattr(sup, "arbiter"):
             return fn()
@@ -1025,6 +1062,29 @@ class NovaVoiceAssistant:
             self.history = saved_history
             self._in_subtask = False
 
+    def _handle_assess_codebase(self, path: str = ".") -> str:
+        target = validate_workspace_path(Path(path).expanduser(), operation="list")
+        return json.dumps(self.codebase_assessor.assess(str(target)), indent=2)
+
+    def _handle_manage_todos(
+        self,
+        action: str,
+        content: str = "",
+        priority: str = "medium",
+        todo_id: int = -1,
+        status: str = "in_progress",
+    ) -> str:
+        act = (action or "").strip().lower()
+        if act == "add":
+            if not content.strip():
+                return "Error: content is required for action='add'."
+            return json.dumps(self.todos.add(content, priority=priority), indent=2)
+        if act == "update":
+            return json.dumps(self.todos.update(int(todo_id), status), indent=2)
+        if act == "stats":
+            return json.dumps(self.todos.stats(), indent=2)
+        return json.dumps({"todos": self.todos.list_items(), "stats": self.todos.stats()}, indent=2)
+
     def _handle_grep_content(self, pattern: str, path: str = ".") -> str:
         base = validate_workspace_path(Path(path).expanduser(), operation="search")
         rx = re.compile(pattern, re.IGNORECASE)
@@ -1132,6 +1192,17 @@ class NovaVoiceAssistant:
         tool_calls_count = 0
         tool_errors_count = 0
         input_obs = self.perception.ingest_input(user_text or "resume", modality="voice" if voice_output else "text")
+        assessment = route_specialist(user_text or "")
+        self.last_intent_assessment = {
+            "intent": assessment.intent.value,
+            "specialist": assessment.specialist,
+            "escalate_to_mlx": assessment.escalate_to_mlx,
+            "contradictions": list(assessment.contradictions),
+            "advisory_risk_flags": list(assessment.advisory_risk_flags),
+            "reason": assessment.reason,
+        }
+        # Advisory risk flags raise Arbiter scrutiny on tool calls; they NEVER block normal chat.
+        self._active_advisory_risk_flags = list(assessment.advisory_risk_flags)
         active_goal = self.goal_manager.set_goal(user_text or (resume_task_id or "task"))
         active_plan = self.planner.create_plan(user_text or (resume_task_id or "task"))
         self.working_memory.set("active_goal", active_goal.description, salience=1.0)
