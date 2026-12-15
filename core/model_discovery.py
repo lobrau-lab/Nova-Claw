@@ -137,7 +137,7 @@ def _model_picker_rank_and_tag(model_id: str) -> tuple[int, str]:
     low = model_id.lower()
     if "qwen3.5" in low:
         return (0, "MLX · recommended")
-    if low.startswith("mlx-community/") or low.startswith("omlx/"):
+    if low.startswith(("mlx-community/", "omlx/", "lmstudio-community/")) or "-mlx" in low:
         return (1, "MLX")
     if low.startswith("llamacpp/") or low.startswith("ollama/"):
         return (2, "GGUF")
