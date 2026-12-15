@@ -67,6 +67,7 @@ from core.cognitive import (
 from core.intent_orchestrator import CodebaseAssessor, TodoManager, route_specialist
 from core.macos_lookup import MacOSDictionaryLookup
 from core.urban_lookup import UrbanDictionaryLookup
+from core.uniqueness_engine import RepeatEscalator
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -143,6 +144,7 @@ class NovaVoiceAssistant:
         self.last_intent_assessment: Optional[Dict[str, Any]] = None
         self._active_advisory_risk_flags: List[str] = []
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
+        self.repeat_escalator = RepeatEscalator()
         self._register_default_skills()
 
     def _ensure_cognitive_components(self) -> None:
@@ -1545,6 +1547,30 @@ class NovaVoiceAssistant:
                 user_text = urban.build_llm_enrichment_prompt(rest, res)
                 lookup_force_llm = True
 
+            if low_cmd == "/unique" or low_cmd.startswith("/unique "):
+                repeat_esc = getattr(self, "repeat_escalator", None)
+                if repeat_esc is None:
+                    repeat_esc = RepeatEscalator()
+                    self.repeat_escalator = repeat_esc
+                rest_u = stripped_cmd[7:].strip().lower()
+                if rest_u in ("on", "enable"):
+                    repeat_esc.enabled = True
+                    final_content = "Anti-self-plagiarism Repeat Escalator is **ON** (repeats automatically escalate with a fresh lens & LLM pass)."
+                elif rest_u in ("off", "disable"):
+                    repeat_esc.enabled = False
+                    final_content = "Anti-self-plagiarism Repeat Escalator is **OFF** (exact/semantic caches may return repeat answers)."
+                elif rest_u == "reset":
+                    repeat_esc.reset()
+                    final_content = "Cleared session repeat history for Repeat Escalator."
+                else:
+                    final_content = json.dumps(repeat_esc.stats(), indent=2)
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "repeat_escalator"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
             if low_cmd == "/cascade" or low_cmd.startswith("/cascade "):
                 sem_casc = getattr(self, "semantic_cascade", None) or SemanticMemoizationCascade()
                 self.semantic_cascade = sem_casc
@@ -1630,11 +1656,18 @@ class NovaVoiceAssistant:
                 duel_oneshot = True
 
             duel_turn = bool((duel_mgr is not None and duel_mgr.active) or duel_oneshot)
-            force_llm = bool(getattr(self, "_duel_force_llm", False)) or lookup_force_llm
+            repeat_esc = getattr(self, "repeat_escalator", None)
+            repeat_force_llm = bool(
+                not duel_turn and repeat_esc is not None and repeat_esc.should_force_llm(user_text)
+            )
+            force_llm = bool(getattr(self, "_duel_force_llm", False)) or lookup_force_llm or repeat_force_llm
 
             if not force_llm and self._is_casual_request(user_text):
                 t0_cas = time.perf_counter()
                 final_content = self._casual_response(user_text)
+                if repeat_esc is not None and not duel_turn:
+                    final_content = repeat_esc.mutate_fastpath_response(user_text, final_content)
+                    repeat_esc.record_answer(user_text, final_content)
                 if duel_turn and duel_mgr is not None:
                     final_content = duel_mgr.record_intercept(
                         user_text,
@@ -1656,6 +1689,9 @@ class NovaVoiceAssistant:
                 route_hit = static_router.evaluate(user_text, controller=getattr(self, "controller", None))
                 if route_hit.get("matched"):
                     final_content = route_hit["response"]
+                    if repeat_esc is not None and not duel_turn:
+                        final_content = repeat_esc.mutate_fastpath_response(user_text, final_content)
+                        repeat_esc.record_answer(user_text, final_content)
                     if duel_turn and duel_mgr is not None:
                         final_content = duel_mgr.record_intercept(
                             user_text,
@@ -1679,6 +1715,9 @@ class NovaVoiceAssistant:
                     sem_hit = None
                 if sem_hit is not None and sem_hit.get("answer"):
                     final_content = str(sem_hit["answer"])
+                    if repeat_esc is not None and not duel_turn:
+                        final_content = repeat_esc.mutate_fastpath_response(user_text, final_content)
+                        repeat_esc.record_answer(user_text, final_content)
                     if duel_turn and duel_mgr is not None:
                         tier_names = {0: "Tier 0 (Exact Cache)", 1: "Tier 2 (Semantic Vote)", 2: "Tier 1 (Cascade Rule)"}
                         final_content = duel_mgr.record_intercept(
@@ -1859,6 +1898,11 @@ class NovaVoiceAssistant:
                 urban_gloss = urban_lookup.build_passive_gloss(user_text)
                 if urban_gloss:
                     user_payload += "\n\n" + urban_gloss
+            _repeat_esc = getattr(self, "repeat_escalator", None)
+            if _repeat_esc is not None and not locals().get("duel_turn", False):
+                esc_directive = _repeat_esc.build_escalation_directive(user_text)
+                if esc_directive:
+                    user_payload += "\n\n" + esc_directive
             messages = [{"role": "system", "content": system_prompt}] + list(self.history) + [
                 {"role": "user", "content": user_payload}
             ]
@@ -2062,6 +2106,9 @@ class NovaVoiceAssistant:
                     )
                 except Exception:
                     pass
+            _repeat_esc_done = getattr(self, "repeat_escalator", None)
+            if _repeat_esc_done is not None:
+                _repeat_esc_done.record_answer(user_text, final_content)
             _duel_active = locals().get("duel_turn", False) or bool(getattr(getattr(self, "duel", None), "active", False))
             if _duel_active and getattr(self, "duel", None) is not None:
                 final_content = self.duel.record_breakthrough(
