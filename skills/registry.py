@@ -73,7 +73,8 @@ class SkillRegistry:
         "dir", "directory", "repo", "codebase", "git", "terminal", "shell", "command",
         "generate", "story", "poem", "game", "sync", "import", "docx", "research",
         "cascade", "lexicon", "gloss", "trajectory",
-        "smack", "synonym", "thesaurus", "synonymize", "define",
+        "smack", "synonym", "thesaurus", "synonymize", "define", "webster",
+        "ideas", "connections", "link", "crawl",
     )
 
     def select_definitions(

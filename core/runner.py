@@ -201,6 +201,12 @@ class ExecutionGovernor:
                 output_threads = [stdout_thread, stderr_thread]
                 deadline = time.monotonic() + timeout
                 timed_out = False
+                halted_alert = None
+                use_watchdog = os.environ.get("NOVA_WATCHDOG_FREEZE", "0").strip().lower() in ("1", "true", "yes")
+                watchdog = None
+                if use_watchdog:
+                    from core.process_watchdog import ProcessWatchdog
+                    watchdog = ProcessWatchdog(proc.pid)
                 try:
                     while proc.poll() is None:
                         if cancel_event and cancel_event.is_set():
@@ -208,6 +214,12 @@ class ExecutionGovernor:
                             proc.wait()
                             exit_code = 130
                             break
+                        if watchdog is not None:
+                            alert = watchdog.check()
+                            if alert is not None:
+                                halted_alert = alert
+                                exit_code = 19  # SIGSTOP-frozen, resumable
+                                break
                         if time.monotonic() >= deadline:
                             raise subprocess.TimeoutExpired(cmd_args, timeout)
                         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
@@ -218,6 +230,18 @@ class ExecutionGovernor:
                     _kill_process_tree(proc)
                     proc.wait()
                     exit_code = 124
+                if halted_alert is not None:
+                    stderr += f"\n[watchdog] Process tree FROZEN (resumable via SIGCONT): {halted_alert.to_dict()}"
+                    self.store.update_status(job_id, "PAUSED", failure_class="WATCHDOG_FROZEN")
+                    return ExecutionResult(
+                        job_id=job_id,
+                        status="PAUSED",
+                        exit_code=19,
+                        stdout=_captured_text(stdout_capture),
+                        stderr=_captured_text(stderr_capture) + stderr,
+                        failure_class="WATCHDOG_FROZEN",
+                        duration=time.time() - start_time,
+                    )
                 for thread in output_threads:
                     thread.join(timeout=max(0.0, deadline - time.monotonic()))
                 if any(thread.is_alive() for thread in output_threads):

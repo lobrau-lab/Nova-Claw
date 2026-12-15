@@ -22,6 +22,7 @@ from core.workspace import validate_workspace_path, is_path_in_approved_workspac
 from core.harness import build_system_prompt, auto_tune_environment
 from core.static_router import StaticDecisionRouter, save_note_to_desktop
 from core.cognitive_cascade import CognitiveCascade
+from core.semantic_cascade import SemanticMemoizationCascade
 from core.smack_thesaurus import SmackThesaurus
 from core.if_helpers import ConversationalIfEngine
 from core.tool_contracts import ToolContext
@@ -47,6 +48,7 @@ from skills.obsidian_brain import (
     read_obsidian_note,
     search_obsidian_notes,
     sync_obsidian_vault,
+    synthesize_obsidian_ideas,
     write_obsidian_note,
 )
 from skills.research_storage import create_research_category, list_research_categories, save_research_report
@@ -101,6 +103,7 @@ class NovaVoiceAssistant:
         self.controller = ComputerController()
         self.static_router = StaticDecisionRouter()
         self.cascade = CognitiveCascade()
+        self.semantic_cascade = SemanticMemoizationCascade()
         self.smack = SmackThesaurus()
         self.if_helpers = ConversationalIfEngine()
         self.capabilities = build_capability_registry()
@@ -507,6 +510,23 @@ class NovaVoiceAssistant:
             self._handle_obsidian_organize_and_link,
         ))
         self.registry.register(Skill(
+            "obsidian_spawn_ideas",
+            "Crawl an Obsidian vault, find cross-category/overlooked note connections, spawn new bridge ideas, optionally run web searches on those ideas, and write linked Markdown notes into the vault.",
+            {
+                "type": "object",
+                "properties": {
+                    "vault_path": {"type": "string", "description": "Obsidian vault path (optional; auto-discovers first vault if omitted)"},
+                    "min_similarity": {"type": "number", "description": "Minimum TF-IDF similarity threshold (default 0.14)"},
+                    "max_ideas": {"type": "integer", "minimum": 1, "maximum": 15, "description": "Maximum bridge ideas to generate (default 5)"},
+                    "run_web_search": {"type": "boolean", "description": "Run live web searches for each spawned idea (default false)"},
+                    "write_notes": {"type": "boolean", "description": "Write linked Markdown idea notes into the vault (default false)"},
+                    "subfolder": {"type": "string", "description": "Target subfolder inside vault (default 'Spawned Ideas')"},
+                },
+                "additionalProperties": False,
+            },
+            self._handle_obsidian_spawn_ideas,
+        ))
+        self.registry.register(Skill(
             "discover_system_tools",
             "Scan installed CLI binaries (nmap, ffmpeg, sox, etc.) and macOS apps and index their flags.",
             {"type": "object", "properties": {"include_help": {"type": "boolean"}}, "additionalProperties": False},
@@ -898,6 +918,47 @@ class NovaVoiceAssistant:
             indent=2,
             default=str,
         )
+
+    def _handle_obsidian_spawn_ideas(
+        self,
+        vault_path: str = "",
+        min_similarity: float = 0.14,
+        max_ideas: int = 5,
+        run_web_search: bool = False,
+        write_notes: bool = False,
+        subfolder: str = "Spawned Ideas",
+    ) -> str:
+        vault = self._resolve_obsidian_vault(vault_path)
+        if vault is None:
+            return "Error: no Obsidian vault found. Provide vault_path or set NOVA_OBSIDIAN_VAULTS."
+        cap = "obsidian_write" if write_notes else "obsidian_read"
+        denied = self._check_perm(cap, path=str(vault))
+        if denied:
+            return denied
+        if run_web_search:
+            web_denied = self._check_perm("web_search")
+            if web_denied:
+                return web_denied
+        def _run() -> Dict[str, Any]:
+            return synthesize_obsidian_ideas(
+                vault,
+                min_similarity=min_similarity,
+                max_ideas=max_ideas,
+                run_web_search=run_web_search,
+                write_notes=write_notes,
+                subfolder=subfolder,
+            )
+        if write_notes:
+            res = self._run_with_arbiter_gate(
+                "obsidian_spawn_ideas",
+                "obsidian_write",
+                {"vault_path": str(vault), "subfolder": subfolder, "run_web_search": run_web_search},
+                _run,
+                idempotent=True,
+                target_resource=f"{vault}/{subfolder}",
+            )
+            return json.dumps(res, indent=2, default=str)
+        return json.dumps(_run(), indent=2, default=str)
 
     def _handle_discover_system_tools(self, include_help: bool = True) -> str:
         from skills.system_discovery import discover_system_tools
@@ -1323,6 +1384,40 @@ class NovaVoiceAssistant:
                     self.tts.speak(final_content)
                 return final_content
 
+            if low_cmd == "/webster" or low_cmd.startswith("/webster "):
+                rest = stripped_cmd[8:].strip()
+                if not rest or rest.lower() in ("help", "-h", "--help"):
+                    final_content = (
+                        "Webster Dictionary Input Expander (`/webster`):\n"
+                        "  /webster <text>        — Replace each word with its literal dictionary definition\n"
+                        "  /webster gloss <text>  — Build a compact domain-aware lexical gloss block"
+                    )
+                elif rest.lower().startswith("gloss "):
+                    cascade = getattr(self, "cascade", None) or CognitiveCascade()
+                    self.cascade = cascade
+                    final_content = cascade.translate(rest[6:].strip(), mode="cognitive_gloss")["cognitive_gloss_prompt"]
+                else:
+                    smack = getattr(self, "smack", None) or SmackThesaurus()
+                    self.smack = smack
+                    final_content = smack.rewrite(rest, mode="definition", learn=True)
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "webster_lexicon"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
+            if low_cmd == "/cascade" or low_cmd.startswith("/cascade "):
+                sem_casc = getattr(self, "semantic_cascade", None) or SemanticMemoizationCascade()
+                self.semantic_cascade = sem_casc
+                final_content = sem_casc.handle_command(stripped_cmd[8:].strip())
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "semantic_cascade"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
             if low_cmd == "/if" or low_cmd.startswith("/if "):
                 if_helpers = getattr(self, "if_helpers", None)
                 if if_helpers is None:
@@ -1355,6 +1450,27 @@ class NovaVoiceAssistant:
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {"tokens_saved": route_hit.get("tokens_saved", 0), "source": "static_router"}
                     if voice_output:
+                        self.tts.speak(final_content)
+                    return final_content
+
+            # Check 4-tier SemanticMemoizationCascade (Tier 0 exact -> Tier 1 semantic >= tau -> Tier 2 rules)
+            sem_casc = getattr(self, "semantic_cascade", None)
+            if sem_casc is not None:
+                try:
+                    sem_hit = sem_casc.lookup(user_text, enforce_memoizable=True)
+                except Exception:
+                    sem_hit = None
+                if sem_hit is not None and sem_hit.get("answer"):
+                    final_content = str(sem_hit["answer"])
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {
+                        "tokens_saved": max(64, len(final_content.split()) * 2),
+                        "source": f"semantic_cascade_tier{sem_hit['tier_hit']}",
+                        "confidence": sem_hit.get("confidence", 1.0),
+                        "latency_ms": sem_hit.get("latency_ms", 0.0),
+                    }
+                    if voice_output and hasattr(self, "tts"):
                         self.tts.speak(final_content)
                     return final_content
 
@@ -1648,6 +1764,19 @@ class NovaVoiceAssistant:
         if task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)
+            sem_casc = getattr(self, "semantic_cascade", None)
+            if sem_casc is not None:
+                try:
+                    sem_casc.retain(
+                        user_text,
+                        final_content,
+                        source="llm",
+                        intent=assessment.intent.value,
+                        enforce_memoizable=True,
+                        tools_used=tools_used,
+                    )
+                except Exception:
+                    pass
             cascade = getattr(self, "cascade", None)
             if cascade is not None:
                 try:

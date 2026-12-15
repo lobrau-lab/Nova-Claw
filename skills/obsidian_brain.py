@@ -768,3 +768,102 @@ def analyze_obsidian_vault(
         "moc_path": moc_path,
         "linked_notes_updated": linked_notes,
     }
+
+
+def synthesize_obsidian_ideas(
+    vault_path: Union[str, Path],
+    *,
+    min_similarity: float = 0.14,
+    max_ideas: int = 5,
+    run_web_search: bool = False,
+    write_notes: bool = False,
+    subfolder: str = "Spawned Ideas",
+    search_fn: Optional[Any] = None,
+    index_store: Optional[IndexStore] = None,
+) -> Dict[str, Any]:
+    """Crawl an Obsidian vault, synthesize new ideas from overlooked/cross-category note pairs,
+    optionally run web searches on the spawned ideas, and optionally write linked idea notes.
+    """
+    vault = Path(vault_path).expanduser().resolve()
+    analysis = analyze_obsidian_vault(
+        vault,
+        min_similarity=min_similarity,
+        write_moc=False,
+        apply_links=False,
+        index_store=index_store,
+    )
+    links = list(analysis.get("suggested_links", []))
+    links.sort(key=lambda x: (not bool(x.get("cross_category")), -float(x.get("similarity", 0.0))))
+    chosen = links[: max(1, int(max_ideas))]
+
+    if run_web_search and search_fn is None:
+        from tools.web_search import execute_web_search
+        search_fn = execute_web_search
+
+    ideas: List[Dict[str, Any]] = []
+    created_notes: List[Dict[str, str]] = []
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for idx, link in enumerate(chosen, 1):
+        sa = Path(link["note_a"]).stem
+        sb = Path(link["note_b"]).stem
+        concepts = list(link.get("shared_concepts", []))
+        concept_str = ", ".join(concepts) if concepts else "shared themes"
+        idea_title = f"Bridge Idea - {link['title_a']} x {link['title_b']}"
+        search_query = f"{link['title_a']} {link['title_b']} {' '.join(concepts[:3])}".strip()
+
+        web_summary = ""
+        if run_web_search and search_fn is not None:
+            try:
+                web_summary = str(search_fn(search_query))[:2000]
+            except Exception as exc:
+                web_summary = f"Web search error: {exc}"
+
+        idea_entry: Dict[str, Any] = {
+            "idea_title": idea_title,
+            "note_a": link["note_a"],
+            "note_b": link["note_b"],
+            "similarity": link["similarity"],
+            "cross_category": bool(link.get("cross_category")),
+            "shared_concepts": concepts,
+            "suggested_search_query": search_query,
+            "web_research": web_summary,
+        }
+
+        if write_notes:
+            safe_name = re.sub(r"[^\w\s.-]", "_", f"{idx:02d}_{sa}_x_{sb}").strip()[:96]
+            rel_path = f"{subfolder.strip('/')}/{safe_name}.md" if subfolder.strip("/") else f"{safe_name}.md"
+            md_lines = [
+                "---",
+                f'title: "{idea_title.replace(chr(34), chr(39))}"',
+                f"created_at: {now_iso}",
+                "tags: [spawned-idea, nova-synthesis]",
+                "---",
+                "",
+                f"# {idea_title}",
+                "",
+                "## Connected Source Notes",
+                f"- [[{sa}|{link['title_a']}]]",
+                f"- [[{sb}|{link['title_b']}]]",
+                "",
+                f"**Similarity:** `{link['similarity']:.2f}` · **Shared Concepts:** {concept_str}",
+                "",
+                "## Research Prompt / Next Exploration",
+                f"- Suggested web query: `{search_query}`",
+                f"- Explore how concepts from [[{sa}]] can combine with [[{sb}]] around: {concept_str}.",
+            ]
+            if web_summary:
+                md_lines.extend(["", "## Web Research Findings", "", web_summary])
+            res = write_obsidian_note(vault, rel_path, "\n".join(md_lines) + "\n", append=False, index_store=index_store)
+            idea_entry["created_note"] = rel_path
+            created_notes.append({"rel_path": rel_path, "path": res["path"], "title": res["title"]})
+
+        ideas.append(idea_entry)
+
+    return {
+        "vault": str(vault),
+        "total_notes_scanned": analysis.get("total_notes", 0),
+        "ideas_count": len(ideas),
+        "ideas": ideas,
+        "created_notes": created_notes,
+    }
