@@ -11,8 +11,14 @@ PROJECTS_ROOT="$(CDPATH= cd -- "$NOVA_HOME/.." && pwd)"
 EVR_ROOT="${EVR_ROOT:-$PROJECTS_ROOT/evr-universe}"
 EVR_BIN="${EVR_BIN:-$EVR_ROOT/server/server}"
 PROVIDERS="${EVR_PROVIDERS_FILE:-$EVR_ROOT/providers.json}"
-EVR_MODEL="${EVR_MODEL_PATH:-$PROJECTS_ROOT/models/evr-model-b-code.evrbin}"
-DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr/auto}"
+if [ -n "${EVR_MODEL_PATH:-}" ]; then
+  EVR_MODEL="$EVR_MODEL_PATH"
+elif [ -f "$PROJECTS_ROOT/models/evr-v3-200m-code.evrbin" ]; then
+  EVR_MODEL="$PROJECTS_ROOT/models/evr-v3-200m-code.evrbin"
+else
+  EVR_MODEL="$PROJECTS_ROOT/models/evr-model-b-code.evrbin"
+fi
+DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-local}"
 BUDGET_MB="${EVR_RESIDENCY_BUDGET_MB:-24576}"
 ADDR="${EVR_ADDR:-}"
 HOST=""

@@ -135,19 +135,21 @@ def recommend_best_model(
 
 def _model_picker_rank_and_tag(model_id: str) -> tuple[int, str]:
     low = model_id.lower()
+    if low == "evr-local":
+        return (0, "EVR v3 DeltaNet · Metal · default")
     if "qwen3.5" in low:
-        return (0, "MLX · recommended")
+        return (1, "MLX · recommended")
     if low.startswith(("mlx-community/", "omlx/", "lmstudio-community/")) or "-mlx" in low:
-        return (1, "MLX")
+        return (2, "MLX")
     if low.startswith("llamacpp/") or low.startswith("ollama/"):
-        return (2, "GGUF")
+        return (3, "GGUF")
     if low == "evr/auto":
-        return (3, "EVR auto · experimental")
-    if low == "evr-local" or low.startswith("evr/"):
-        return (4, "EVR native · experimental")
+        return (4, "EVR auto · experimental")
+    if low.startswith("evr/"):
+        return (5, "EVR native · experimental")
     if "engram" in low:
-        return (5, "Engram agent")
-    return (6, "provider")
+        return (6, "Engram agent")
+    return (7, "provider")
 
 
 def choose_universal_model(evr_url: Optional[str] = None) -> Optional[str]:
@@ -168,7 +170,7 @@ def choose_universal_model(evr_url: Optional[str] = None) -> Optional[str]:
     ids = [m["id"] for m in models]
 
     preferred = os.getenv("NOVA_MODEL") or config.DEFAULT_MODEL or ""
-    if preferred and preferred in ids and not preferred.startswith("evr"):
+    if preferred and preferred in ids and (preferred == "evr-local" or not preferred.startswith("evr")):
         default_id = preferred
     else:
         default_id = ids[0]

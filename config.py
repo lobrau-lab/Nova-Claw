@@ -129,6 +129,23 @@ def _evr_max_tokens(default: int, *, floor: int = 1, ceiling: Optional[int] = No
 
 
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
+    "evr-local": {
+        "family": "evr",
+        "variant": "v3-deltanet",
+        "repo_id": "evr-local",
+        "omlx_id": "evr-local",
+        "aliases": ["evr-local", "evr:v3", "evr-v3", "evr-v3-200m-code", "evr"],
+        "backend": "omlx",
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "max_tokens": _evr_max_tokens(256),
+        "max_context_tokens": 4096,
+        "kv_slots": 8,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "system"],
+        "required_memory_mb": 350,
+        "description": "EVRv3 200M Gated DeltaNet (int8, Metal) native via evrd.",
+    },
     "evr-code": {
         "family": "evr",
         "variant": "code",
@@ -338,7 +355,7 @@ def normalize_backend(value: Optional[str] = None) -> str:
 def is_evr_model_id(model_name: Optional[str]) -> bool:
     """True when a persisted model id belongs to the EVR Universe namespace."""
     low = str(model_name or "").strip().lower()
-    return low.startswith("evr/") or low.startswith("evr:")
+    return low == "evr-local" or low.startswith("evr/") or low.startswith("evr:")
 
 
 def load_persisted_model_state() -> Dict[str, Any]:

@@ -30,7 +30,13 @@ start_evr_universal() {
   DISCOVER="$EVR_ROOT/server/adapters/discover_providers.py"
   PROVIDERS="$EVR_ROOT/providers.json"
   EVR_BIN="${EVR_BIN:-$EVR_ROOT/server/server}"
-  EVR_MODEL="${EVR_MODEL_PATH:-$PROJECTS_ROOT/models/evr-model-b-code.evrbin}"
+  if [ -n "${EVR_MODEL_PATH:-}" ]; then
+    EVR_MODEL="$EVR_MODEL_PATH"
+  elif [ -f "$PROJECTS_ROOT/models/evr-v3-200m-code.evrbin" ]; then
+    EVR_MODEL="$PROJECTS_ROOT/models/evr-v3-200m-code.evrbin"
+  else
+    EVR_MODEL="$PROJECTS_ROOT/models/evr-model-b-code.evrbin"
+  fi
   EVR_BUDGET="${EVR_RESIDENCY_BUDGET_MB:-24576}"
 
   if [ -f "$DISCOVER" ]; then
@@ -47,7 +53,7 @@ start_evr_universal() {
       EVR_MODEL_PATH="$EVR_MODEL" \
         EVR_LAZY_LOAD="${EVR_LAZY_LOAD:-1}" \
         EVR_PROVIDERS_FILE="$PROVIDERS" \
-        EVR_DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr/auto}" \
+        EVR_DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-local}" \
         EVR_RESIDENCY_BUDGET_MB="$EVR_BUDGET" \
         EVR_WORKSPACE_ROOT="$PROJECTS_ROOT" \
         nohup "$EVR_BIN" >>"$HOME/.evr/evrd.log" 2>&1 </dev/null &
@@ -81,7 +87,7 @@ start_evr_universal() {
 if [ "$#" -eq 0 ]; then
   start_evr_universal
   export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-  export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+  export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
   export NOVA_IGNORE_MODEL_STATE=1
   exec "$PY" "$NOVA_HOME/nova.py" pick-launch repl
 fi
@@ -91,7 +97,7 @@ case "$1" in
     shift
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
     export OMLX_URL="$EVR_URL"
     exec "$PY" "$NOVA_HOME/nova.py" ask "Use memory_search to find: $*" --no-voice
     ;;
@@ -99,7 +105,7 @@ case "$1" in
     shift
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
     export OMLX_URL="$EVR_URL"
     exec "$PY" "$NOVA_HOME/nova.py" continue "$@"
     ;;
@@ -112,14 +118,14 @@ case "$1" in
     shift
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
     export NOVA_IGNORE_MODEL_STATE=1
     exec "$PY" "$NOVA_HOME/nova.py" pick-launch "$MODE" "$@"
     ;;
   ask)
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr/auto}}"
+    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
     exec "$PY" "$NOVA_HOME/nova.py" "$@"
     ;;
   status|clean|doctor|live|train|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|discard-task|onboard|obsidian|outbox|config|tools|mcp|self-check|minutes|pick-launch|--help|-h|--api-version)

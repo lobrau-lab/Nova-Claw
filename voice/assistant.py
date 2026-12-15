@@ -464,6 +464,48 @@ class NovaVoiceAssistant:
             {"type": "object", "properties": {"relative_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "test_modules": {"type": "array"}}, "required": ["relative_path", "old_string", "new_string"], "additionalProperties": False},
             self._handle_self_patch,
         ))
+        self.registry.register(Skill(
+            "list_directory",
+            "Lists files and subdirectories inside an approved workspace path with sizes and bounded depth.",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory path inside approved workspace (default '.')"},
+                    "max_depth": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Traversal depth (default 2)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max entries to return (default 100)"},
+                },
+                "additionalProperties": False,
+            },
+            self._handle_list_directory,
+        ))
+        self.registry.register(Skill(
+            "fetch_url",
+            "Fetches an HTTP/HTTPS web page or API document and extracts readable text (untrusted data; blocks private/loopback IPs).",
+            {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public http:// or https:// URL to fetch"},
+                    "max_chars": {"type": "integer", "minimum": 200, "maximum": 12000, "description": "Max characters to return (default 4000)"},
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+            self._handle_fetch_url,
+        ))
+        self.registry.register(Skill(
+            "delegate_subtask",
+            "Delegates a focused coding or research subtask to an isolated bounded subagent with its own fresh context window.",
+            {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Clear, self-contained task description for the subagent"},
+                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Max tool steps for the subagent (default 4)"},
+                },
+                "required": ["task"],
+                "additionalProperties": False,
+            },
+            self._handle_delegate_subtask,
+        ))
         index_store = IndexStore()
         for definition in self.registry.list_definitions():
             function = definition["function"]
@@ -765,6 +807,116 @@ class NovaVoiceAssistant:
         matches = [str(m) for m in list(base.glob(pattern))[:95]]
         return "\n".join(matches) if matches else "No matching files."
 
+    def _handle_list_directory(self, path: str = ".", max_depth: int = 2, limit: int = 100) -> str:
+        base = validate_workspace_path(Path(path).expanduser(), operation="list")
+        if not base.is_dir():
+            return f"Error: Directory not found: {base}"
+        max_depth = max(1, min(int(max_depth), 3))
+        limit = max(1, min(int(limit), 200))
+        skip_names = {".git", "venv", "__pycache__", "node_modules", ".DS_Store"}
+        rows: List[str] = []
+
+        def _walk(cur: Path, depth: int) -> None:
+            if depth > max_depth or len(rows) >= limit:
+                return
+            try:
+                entries = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                return
+            for entry in entries:
+                if entry.name in skip_names:
+                    continue
+                rel = entry.relative_to(base)
+                if entry.is_dir():
+                    rows.append(f"[dir]  {rel}/")
+                    if len(rows) >= limit:
+                        return
+                    if depth < max_depth:
+                        _walk(entry, depth + 1)
+                else:
+                    try:
+                        size = entry.stat().st_size
+                    except OSError:
+                        size = 0
+                    rows.append(f"[file] {rel} ({size} B)")
+                    if len(rows) >= limit:
+                        return
+
+        _walk(base, 1)
+        return "\n".join(rows) if rows else f"(empty directory: {base})"
+
+    def _handle_fetch_url(self, url: str, max_chars: int = 4000) -> str:
+        import ipaddress
+        import socket
+        import urllib.parse
+        import urllib.request
+        from html.parser import HTMLParser
+
+        parsed = urllib.parse.urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "Error: url must be a valid http:// or https:// address."
+        try:
+            infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+            for _, _, _, _, sockaddr in infos:
+                ip = ipaddress.ip_address(sockaddr[0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return f"Error: refused to fetch private/loopback address ({ip})."
+        except Exception as exc:
+            return f"Error resolving host {parsed.hostname}: {exc}"
+
+        class _TextExtractor(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self._skip = False
+                self.parts: List[str] = []
+
+            def handle_starttag(self, tag: str, attrs: Any) -> None:
+                if tag.lower() in ("script", "style", "noscript"):
+                    self._skip = True
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() in ("script", "style", "noscript"):
+                    self._skip = False
+
+            def handle_data(self, data: str) -> None:
+                if not self._skip:
+                    stripped = data.strip()
+                    if stripped:
+                        self.parts.append(stripped)
+
+        req = urllib.request.Request(url, headers={"User-Agent": "Nova-Claw/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+                ctype = str(resp.headers.get("Content-Type", "")).lower()
+        except Exception as exc:
+            return f"Error fetching {url}: {exc}"
+
+        if "html" in ctype or "<html" in raw[:500].lower():
+            parser = _TextExtractor()
+            parser.feed(raw)
+            text = "\n".join(parser.parts)
+        else:
+            text = raw
+        cap = max(200, min(int(max_chars), config.MAX_TOOL_OUTPUT_CHARS))
+        return f"[Untrusted Web Content from {url}]\n{text[:cap]}"
+
+    def _handle_delegate_subtask(self, task: str, max_steps: int = 4) -> str:
+        if getattr(self, "_in_subtask", False):
+            return "Error: nested subtask delegation is disabled to prevent recursion."
+        if not task or not task.strip():
+            return "Error: task description is required."
+        saved_history = list(self.history)
+        self._in_subtask = True
+        try:
+            self.history = []
+            bounded_steps = max(1, min(int(max_steps), 8))
+            result = self.process_command(task.strip(), voice_output=False, max_steps=bounded_steps)
+            return f"[Subtask Result]\n{result}"
+        finally:
+            self.history = saved_history
+            self._in_subtask = False
+
     def _handle_grep_content(self, pattern: str, path: str = ".") -> str:
         base = validate_workspace_path(Path(path).expanduser(), operation="search")
         rx = re.compile(pattern, re.IGNORECASE)
@@ -865,6 +1017,9 @@ class NovaVoiceAssistant:
             "report explicit task states, and ground all claims in observable tool outputs."
         )
         system_prompt, profile = build_system_prompt(base_prompt, self.residency.model_name)
+        is_compact_evr = str(self.residency.model_name or "").strip().lower() == "evr-local"
+        if is_compact_evr:
+            system_prompt = "You are Nova (Claw), a concise local coding and system assistant."
         turn_started_at = time.time()
         tool_calls_count = 0
         tool_errors_count = 0
@@ -911,9 +1066,13 @@ class NovaVoiceAssistant:
                 self.history = self.history[-12:]
 
             skill_hints = []
-            if hasattr(self.registry, "match_skills"):
+            if not is_compact_evr and hasattr(self.registry, "match_skills"):
                 skill_hints = [f"{s.name} ({s.description.split('.')[0]})" for s in self.registry.match_skills(user_text, top_k=3)]
-            user_payload = f"{user_text}\n\n[Relevant User Memories (Untrusted DataPart):\n{context_str}]" if context_str else user_text
+            user_payload = (
+                f"{user_text}\n\n[Relevant User Memories (Untrusted DataPart):\n{context_str}]"
+                if (context_str and not is_compact_evr)
+                else user_text
+            )
             if skill_hints:
                 user_payload += "\n[Autonomous Skill Hints (no '/' needed): " + "; ".join(skill_hints) + "]"
             messages = [{"role": "system", "content": system_prompt}] + list(self.history) + [
