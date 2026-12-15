@@ -66,6 +66,7 @@ from core.cognitive import (
 )
 from core.intent_orchestrator import CodebaseAssessor, TodoManager, route_specialist
 from core.macos_lookup import MacOSDictionaryLookup
+from core.urban_lookup import UrbanDictionaryLookup
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -1460,6 +1461,90 @@ class NovaVoiceAssistant:
                 user_text = mac_lookup.build_llm_enrichment_prompt(rest, res)
                 lookup_force_llm = True
 
+            if low_cmd == "/urban" or low_cmd.startswith("/urban "):
+                urban = getattr(self, "urban_lookup", None)
+                if urban is None:
+                    urban = UrbanDictionaryLookup()
+                    self.urban_lookup = urban
+                rest = stripped_cmd[6:].strip()
+                low_rest = rest.lower()
+                if not rest or low_rest in ("help", "-h", "--help"):
+                    final_content = (
+                        "Urban Dictionary Street-Slang & Pop-Culture Skill (`/urban`):\n"
+                        "  /urban <text>                 — Look up slang/phrases on Urban Dictionary, cache locally, and have the LLM unpack & upgrade it\n"
+                        "  /urban raw <term>             — Return the raw 0-token Urban Dictionary card (meaning, example, related terms)\n"
+                        "  /urban replace <sentence>     — Inline 0-token street-slang expansion across a sentence\n"
+                        "  /urban teach <term> = <def>   — Teach a custom slang term into ~/.deepclaw/urban_lexicon.db\n"
+                        "  /urban stats                  — Show local slang cache count and passive mode state\n"
+                        "  /urban passive on|off|status  — Toggle automatic offline (<5ms) slang glossing on regular LLM turns"
+                    )
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "urban_lookup"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest == "stats":
+                    final_content = json.dumps(urban.stats(), indent=2)
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "urban_lookup"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest in ("passive on", "passive off", "passive status", "passive"):
+                    if low_rest == "passive on":
+                        urban.passive_enabled = True
+                    elif low_rest == "passive off":
+                        urban.passive_enabled = False
+                    state = "ON" if urban.passive_enabled else "OFF"
+                    final_content = f"Passive Urban Dictionary slang enrichment is **{state}** (offline local SQLite cache, <5ms)."
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "urban_lookup"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest.startswith("teach "):
+                    body = rest[6:].strip()
+                    if "=" not in body:
+                        final_content = "Usage: `/urban teach <term> = <definition>`"
+                    else:
+                        t_term, t_def = body.split("=", 1)
+                        try:
+                            saved = urban.teach(t_term, t_def)
+                            final_content = f"Saved slang term **{saved['term']}** to local Urban lexicon: {saved['definition']}"
+                        except ValueError as exc:
+                            final_content = f"Error: {exc}"
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "urban_lookup_teach"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest.startswith("raw "):
+                    raw_query = rest[4:].strip()
+                    res = urban.lookup(raw_query, allow_network=True)
+                    final_content = urban.format_card(res)
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "urban_lookup_raw"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                if low_rest.startswith("replace "):
+                    final_content = urban.replace(rest[8:].strip(), allow_network=True)
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 128, "source": "urban_lookup_replace"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+                # Active `/urban <input>`: ground in Urban Dictionary and hand to LLM for cultural analysis & upgrade
+                res = urban.lookup(rest, allow_network=True)
+                user_text = urban.build_llm_enrichment_prompt(rest, res)
+                lookup_force_llm = True
+
             if low_cmd == "/cascade" or low_cmd.startswith("/cascade "):
                 sem_casc = getattr(self, "semantic_cascade", None) or SemanticMemoizationCascade()
                 self.semantic_cascade = sem_casc
@@ -1764,6 +1849,16 @@ class NovaVoiceAssistant:
                 passive_gloss = mac_lookup.build_passive_gloss(user_text)
                 if passive_gloss:
                     user_payload += "\n\n" + passive_gloss
+            urban_lookup = getattr(self, "urban_lookup", None)
+            if (
+                not is_compact_evr
+                and not (locals().get("lookup_force_llm", False))
+                and urban_lookup is not None
+                and urban_lookup.passive_enabled
+            ):
+                urban_gloss = urban_lookup.build_passive_gloss(user_text)
+                if urban_gloss:
+                    user_payload += "\n\n" + urban_gloss
             messages = [{"role": "system", "content": system_prompt}] + list(self.history) + [
                 {"role": "user", "content": user_payload}
             ]
