@@ -54,8 +54,8 @@ class NovaCliTests(unittest.TestCase):
     def test_model_catalog_preconfigures_architecture_variants(self):
         from core.model_manager import resolve_model_choice
 
-        for choice, expected in (("qwen2.5", ("qwen", "qwen2.5")), ("qwen3.5", ("qwen", "qwen3.5")),
-                                 ("gemma3", ("gemma", "gemma3")), ("gemma4", ("gemma", "gemma4")),
+        for choice, expected in (("evr-qwen", "evr"), ("evr-local", "evr"),
+                                 ("gemma4", ("gemma", "gemma4")), ("gemma4-26b", ("gemma", "gemma4-26b")),
                                  ("gpt-oss:20b", "gpt-oss")):
             resolved = resolve_model_choice(choice)
             if isinstance(expected, tuple):
@@ -184,7 +184,7 @@ class NovaCliTests(unittest.TestCase):
         fake_agent.reset_history.assert_called_once()
         self.assertIn("Lease=AVAILABLE", handle_hud_command(fake_agent, "/status", telemetry=telemetry)[1])
         self.assertIn("job-1", handle_hud_command(fake_agent, "/jobs")[1])
-        self.assertIn("qwen3.5", handle_hud_command(fake_agent, "/model list")[1])
+        self.assertIn("evr-qwen", handle_hud_command(fake_agent, "/model list")[1])
         self.assertEqual(handle_hud_command(fake_agent, "/note")[1], "Usage: /note <text>")
         with patch("core.static_router.save_note_to_desktop", return_value="/tmp/note.md") as save_mock:
             done, msg = handle_hud_command(fake_agent, "/note hello hud")

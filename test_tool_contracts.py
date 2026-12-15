@@ -284,7 +284,7 @@ class ToolContractTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"NOVA_EXPOSE_ALL_TOOLS": "1"}, clear=False):
             all_tools = registry.select_definitions("explain how kv cache works", intent="exploratory")
-            self.assertEqual(len(all_tools), 13)
+            self.assertEqual(len(all_tools), len(registry.list_definitions()))
 
 
 if __name__ == "__main__":

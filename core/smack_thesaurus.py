@@ -224,7 +224,7 @@ class SmackThesaurus:
             self._synonyms[word] = merged
             self._save_json(self.synonym_file, self._synonyms)
 
-    def lookup(self, word: str, *, learn: bool = True) -> Dict[str, Any]:
+    def lookup(self, word: str, *, learn: bool = True, retries: int = 2) -> Dict[str, Any]:
         w = (word or "").lower().strip()
         if not w:
             return {"word": "", "definition": None, "partOfSpeech": None, "synonyms": [], "source": None}
@@ -235,7 +235,7 @@ class SmackThesaurus:
         record = self._lookup_local_lexicon(w)
         # 2. If not found locally (or if we need synonyms via API), try Free Dictionary API.
         if record is None or (learn and not record.get("synonyms")):
-            web_rec = self._fetch_definition(w)
+            web_rec = self._fetch_definition(w, max_retries=retries)
             if web_rec is not None:
                 record = web_rec
 
@@ -271,12 +271,26 @@ class SmackThesaurus:
         *,
         mode: str = "synonym",
         learn: bool = True,
-        pace: float = 0.08,
+        pace: float = 0.0,
         seed: Optional[int] = None,
     ) -> str:
         if mode not in ("synonym", "definition"):
             raise ValueError("mode must be 'synonym' or 'definition'")
         rng = random.Random(seed) if seed is not None else random
+        # Bound synchronous web learning during bulk rewrites (was ~1.1s/word on a dead network).
+        # shortcut: words past the budget/deadline stay unrewritten; upgrade to background fetch if users notice gaps
+        deadline = time.monotonic() + 10.0
+        net_budget = 5
+
+        def _may_fetch(w: str) -> bool:
+            nonlocal net_budget
+            if w in self._cache or not self.allow_web_fallback:
+                return True  # cached or offline-only lookups are cheap
+            if net_budget <= 0 or time.monotonic() > deadline:
+                return False
+            net_budget -= 1
+            return True
+
         out: List[str] = []
         for token in TOKEN_RE.findall(text or ""):
             if not re.fullmatch(r"[A-Za-z']+", token):
@@ -286,15 +300,18 @@ class SmackThesaurus:
             replacement = token
             if mode == "synonym":
                 options = self._synonyms.get(w)
-                if not options and learn:
-                    info = self.lookup(w, learn=learn)
+                if not options and learn and _may_fetch(w):
+                    info = self.lookup(w, learn=learn, retries=1)
                     options = info.get("synonyms") or None
                 if options:
                     replacement = rng.choice(options)
             else:
                 if w not in self._cache and pace > 0 and self.allow_web_fallback and not self.lexicon_db.exists():
                     time.sleep(pace)
-                info = self.lookup(w, learn=learn)
+                if not _may_fetch(w):
+                    out.append(token)
+                    continue
+                info = self.lookup(w, learn=learn, retries=1)
                 replacement = info.get("definition") or token
             out.append(_match_case(token, replacement))
         return "".join(out)

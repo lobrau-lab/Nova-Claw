@@ -203,7 +203,8 @@ class MacOSDictionaryLookup:
 
     def extract_key_terms(self, text: str, *, max_terms: int = 3) -> List[str]:
         """Extract distinctive content words from a sentence for lookup/passive gloss."""
-        words = re.findall(r"[A-Za-z][A-Za-z'-]{3,}", text or "")
+        # Unicode letters (not just ASCII) so accented words like "naïve" are extractable.
+        words = re.findall(r"[^\W\d_][^\W\d_'-]{3,}", text or "", flags=re.UNICODE)
         seen = set()
         candidates: List[str] = []
         for w in words:
@@ -272,25 +273,23 @@ class MacOSDictionaryLookup:
         return "\n".join(lines)
 
     def build_passive_gloss(self, text: str, *, max_terms: int = 3) -> str:
-        """Offline-only (<10ms) passive macOS Dictionary+Thesaurus context block for LLM turns."""
+        """Offline-only (<10ms) passive macOS Dictionary context block for LLM turns.
+
+        Definition-only and truncated to keep per-turn prompt bloat small.
+        shortcut: term selection is longest-word-first; upgrade to rarity scoring if glosses stay noisy.
+        """
         if not self._ready or not (text or "").strip():
             return ""
         terms = self.extract_key_terms(text, max_terms=max_terms)
         parts: List[str] = []
         for term in terms:
-            defn = self.define(term, max_chars=180)
-            thes = self.thesaurus(term, max_chars=140)
-            if not defn and not thes:
+            defn = self.define(term, max_chars=120)
+            if not defn:
                 continue
-            row = f"- {term}:"
-            if defn:
-                row += f" def={defn}"
-            if thes:
-                row += f" | thesaurus={thes}"
-            parts.append(row)
+            parts.append(f"- {term}: {defn}")
         if not parts:
             return ""
-        return "[Passive macOS Dictionary/Thesaurus Reference (Untrusted DataPart):\n" + "\n".join(parts) + "]"
+        return "[Passive macOS Dictionary Reference (Untrusted DataPart):\n" + "\n".join(parts) + "]"
 
     def build_llm_enrichment_prompt(self, user_input: str, result: Dict[str, Any]) -> str:
         """Build an enriched prompt so the LLM analyzes, expands, and rewrites using the lookup."""

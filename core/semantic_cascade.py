@@ -5,9 +5,10 @@ core/semantic_cascade.py — Four-Tier CPU-Only Semantic Memoization Cascade for
 Architecture:
     input
       -> Tier 0: Exact cache        sha256(normalize(input)) -> answer   O(1), <5ms
-      -> Tier 1: Semantic cache     embed(input) -> nearest case if sim >= tau
-                                    (with polarity/intent-conflict abstention)
       -> Tier 2: Rule/intent lib    keyword + promoted high-hit templates
+                                    (deterministic; evaluated BEFORE fuzzy match)
+      -> Tier 1: Semantic cache     embed(input) -> nearest case if sim >= tau
+                                    (with polarity/intent-conflict + scope-drift abstention)
       -> Tier 3: Real LLM           fallback (EVR MLX / callable)
       -> Retain: SQLite WAL write-back with bounded growth:
                  64-bit SimHash alias merge + CNN prototype compression
@@ -59,6 +60,12 @@ _ANTONYM_PAIRS: Tuple[Tuple[str, str], ...] = (
 )
 _NEGATION_WORDS = frozenset({"not", "no", "never", "dont", "don't", "cant", "can't", "without", "disable", "disabled"})
 
+# Filler/stopword deltas that are safe to ignore in Tier 1 scope-drift abstention.
+_FILLER_WORDS = frozenset({
+    "the", "a", "an", "please", "really", "exactly", "now", "just",
+    "actually", "basically", "kindly", "maybe",
+})
+
 # Queries containing temporal/stateful/tool cues must abstain from memoization.
 _STATEFUL_CUES = frozenset({
     "now", "today", "tomorrow", "yesterday", "current", "currently", "latest",
@@ -89,9 +96,17 @@ def is_memoizable_query(text: str, tools_used: Sequence[str] = ()) -> bool:
     words = set(norm.split())
     if words & _STATEFUL_CUES:
         return False
-    if re.search(r"(https?://|~/|/\w|\.\w{1,5}\b)", text or ""):
+    if re.search(r"(https?://|~/|/\w|\.[A-Za-z]{1,5}\b)", text or ""):
         return False
     return True
+
+
+def _has_scope_drift(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> bool:
+    """True when close variants differ on any content word or number (ingress vs egress, 30 vs 80)."""
+    for w in set(tokens_a) ^ set(tokens_b):
+        if w.isdigit() or (len(w) > 2 and w not in _FILLER_WORDS):
+            return True
+    return False
 
 
 def has_intent_conflict(query_a: str, query_b: str) -> bool:
@@ -536,12 +551,12 @@ class SemanticMemoizationCascade:
                 self._persist_case(case)
                 return self._record_hit(0, case.answer, 1.0, case.id, t0)
 
-        # Tier 1: Rule / intent library FIRST (deterministic rules beat fuzzy semantic cache)
+        # Tier 2 (recorded): Rule / intent library FIRST (deterministic rules beat fuzzy semantic cache)
         rule_ans = self._match_rule(query)
         if rule_ans is not None:
             return self._record_hit(2, rule_ans, 1.0, "tier2:rule", t0)
 
-        # Tier 2: Semantic top-k weighted vote (hybrid cosine + Jaccard, source priority, polarity guard)
+        # Tier 1 (recorded): Semantic top-k weighted vote (hybrid cosine + Jaccard, source priority, polarity guard)
         emb = self.embedder.encode_one(query)
         vote = self._semantic_vote(query, norm, emb)
         if vote is not None:
@@ -550,6 +565,8 @@ class SemanticMemoizationCascade:
             winner_case.cost_saved += 0.01
             self._persist_case(winner_case)
             self.stats_data["tier1_sims"].append(best_sim)
+            if len(self.stats_data["tier1_sims"]) > 1000:
+                self.stats_data["tier1_sims"] = self.stats_data["tier1_sims"][-1000:]
             if self.verifier is not None:
                 self.stats_data["precision_samples"].append(1 if self.verifier(query, winner_ans) else 0)
             return self._record_hit(1, winner_ans, best_sim, winner_case.id, t0)
@@ -574,6 +591,9 @@ class SemanticMemoizationCascade:
             if score < self.tau:
                 continue
             if has_intent_conflict(query, case.raw_input):
+                self.stats_data["conflicts_blocked"] += 1
+                continue
+            if _has_scope_drift(q_tokens, case.normalized_input.split()):
                 self.stats_data["conflicts_blocked"] += 1
                 continue
             weight = score * (1.0 + case.hit_count) * SOURCE_PRIORITY.get(case.source, 1)
@@ -714,8 +734,10 @@ class SemanticMemoizationCascade:
 
     def mark_false_positive(self, query_or_id: str) -> int:
         """Record a verified precision miss and purge the offending case."""
-        self.stats_data["precision_samples"].append(0)
-        return self.purge(query_or_id)
+        removed = self.purge(query_or_id)
+        if removed:
+            self.stats_data["precision_samples"].append(0)
+        return removed
 
     def _evict_if_needed(self) -> None:
         while len(self.cases) > self.K:

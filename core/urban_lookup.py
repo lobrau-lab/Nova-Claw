@@ -60,6 +60,8 @@ class UrbanDictionaryLookup:
         self.enable_network = enable_network
         self.timeout = timeout
         self.passive_enabled = os.environ.get("NOVA_PASSIVE_URBAN", "0").strip().lower() in ("1", "true", "on", "yes")
+        # In-process negative cache: terms the live API had no entry for (no refetch storms).
+        self._net_misses: set = set()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -190,6 +192,9 @@ class UrbanDictionaryLookup:
             return cached
         if not allow_network or not self.enable_network:
             return None
+        key = clean.lower()
+        if key in self._net_misses:
+            return None
         url = f"https://api.urbandictionary.com/v0/define?term={urllib.parse.quote(clean)}"
         req = urllib.request.Request(url, headers={"User-Agent": "Nova-Claw/1.0 (UrbanDictionary lookup)"})
         try:
@@ -199,6 +204,7 @@ class UrbanDictionaryLookup:
             return None
         items = [x for x in (data.get("list") or []) if isinstance(x, dict) and x.get("definition")]
         if not items:
+            self._net_misses.add(key)
             return None
         items.sort(key=lambda x: (int(x.get("thumbs_up") or 0) - int(x.get("thumbs_down") or 0)), reverse=True)
         top = items[0]
@@ -223,17 +229,23 @@ class UrbanDictionaryLookup:
         self._save_cache(entry)
         return entry
 
-    def extract_candidates(self, text: str, *, max_terms: int = 3) -> List[str]:
+    def _candidates(self, text: str) -> List[str]:
+        """Slang candidates: 2-word bigrams first (e.g. "no cap"), then stopword-filtered unigrams."""
         words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]{1,}", text or "")
+        lows = [w.lower().strip("'-") for w in words]
         seen = set()
         out: List[str] = []
-        for w in words:
-            low = w.lower().strip("'-")
-            if len(low) < 3 or low in _STOPWORDS or low in seen:
-                continue
-            seen.add(low)
-            out.append(low)
-        return out[:max_terms]
+        for i in range(len(lows) - 1):
+            bg = f"{lows[i]} {lows[i + 1]}"
+            if bg not in seen:
+                seen.add(bg)
+                out.append(bg)
+        for w in lows:
+            if len(w) >= 3 and w not in _STOPWORDS and w not in seen:
+                seen.add(w)
+                out.append(w)
+        # shortcut: cap guards the SQLite IN-clause on huge inputs; raise if prompts grow past ~400 slang candidates
+        return out[:400]
 
     def lookup(self, query: str, *, allow_network: bool = True) -> Dict[str, Any]:
         """Look up a single slang phrase or extract key slang terms from a sentence."""
@@ -245,25 +257,38 @@ class UrbanDictionaryLookup:
             if exact is not None:
                 entries.append(exact)
         if not entries:
-            for term in self.extract_candidates(clean, max_terms=3):
-                hit = self.define(term, allow_network=allow_network)
+            net_budget = 3  # bound live lookups per sentence lookup; cache hits are free
+            for term in self._candidates(clean):
+                if len(entries) >= 3:
+                    break
+                hit = self.define(term, allow_network=False)
+                if hit is None and allow_network and net_budget > 0:
+                    net_budget -= 1
+                    hit = self.define(term, allow_network=True)
                 if hit is not None:
                     entries.append(hit)
         return {"query": clean, "entries": entries}
 
-    def replace(self, text: str, *, allow_network: bool = True) -> str:
-        """Inline slang-to-definition expansion (Urban Dictionary counterpart to /webster & /smack)."""
+    def replace(self, text: str, *, allow_network: bool = False) -> str:
+        """Inline slang-to-definition expansion (Urban Dictionary counterpart to /webster & /smack).
+
+        Cache-only by default (0-token, <10ms); opt into live lookups with allow_network.
+        """
         tokens = re.findall(r"[A-Za-z0-9'-]+|[^A-Za-z0-9'-]+", text or "")
         out: List[str] = []
+        net_budget = 3  # bound live lookups per replace call; cached hits are free
         for tok in tokens:
             if not re.match(r"^[A-Za-z0-9'-]+$", tok):
                 out.append(tok)
                 continue
             low = tok.lower().strip("'-")
-            if len(low) < 3 or low in _STOPWORDS:
+            if len(low) < 3 or low in _STOPWORDS or low.isdigit():
                 out.append(tok)
                 continue
-            hit = self.define(low, allow_network=allow_network, max_chars=90)
+            hit = self.define(low, allow_network=False, max_chars=90)
+            if hit is None and allow_network and net_budget > 0:
+                net_budget -= 1
+                hit = self.define(low, allow_network=True, max_chars=90)
             if hit and hit.get("definition"):
                 short_def = hit["definition"].split(".")[0].strip()
                 out.append(f"{tok} [{short_def}]")
@@ -288,31 +313,36 @@ class UrbanDictionaryLookup:
         return "\n".join(lines)
 
     def build_passive_gloss(self, text: str, *, max_terms: int = 3) -> str:
-        """Offline-only (<5ms) passive Urban Dictionary gloss from local SQLite cache."""
+        """Offline-only (<5ms) passive Urban Dictionary gloss from local SQLite cache.
+
+        Single connection + one IN-query for all candidates (bigrams first), so cost
+        stays flat on long prompts instead of paying a connect() per candidate.
+        """
         if not (text or "").strip():
             return ""
-        words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]{1,}", text)
-        lows = [w.lower().strip("'-") for w in words]
-        candidates: List[str] = []
-        seen = set()
-        # Check 2-word slang bigrams first (e.g. "no cap", "low key")
-        for i in range(len(lows) - 1):
-            bg = f"{lows[i]} {lows[i + 1]}"
-            if bg not in seen:
-                seen.add(bg)
-                candidates.append(bg)
-        for w in lows:
-            if len(w) >= 3 and w not in _STOPWORDS and w not in seen:
-                seen.add(w)
-                candidates.append(w)
-
+        candidates = self._candidates(text)
+        if not candidates:
+            return ""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT term_key, display_term, definition FROM urban_terms "
+                f"WHERE term_key IN ({','.join('?' * len(candidates))})",
+                candidates,
+            ).fetchall()
+        by_key = {row[0]: (row[1], row[2]) for row in rows}
         parts: List[str] = []
+        covered: set = set()  # words already explained by a matched bigram ("no cap" covers "cap")
         for cand in candidates:
-            hit = self._get_cached(cand)
-            if hit is not None:
-                parts.append(f"- {hit['term']}: {hit['definition'][:160]}")
-                if len(parts) >= max_terms:
-                    break
+            row = by_key.get(cand)
+            if row is None:
+                continue
+            words = cand.split()
+            if any(w in covered for w in words):
+                continue
+            parts.append(f"- {row[0]}: {row[1][:160]}")
+            covered.update(words)
+            if len(parts) >= max_terms:
+                break
         if not parts:
             return ""
         return "[Passive Urban Dictionary Slang Reference (Untrusted DataPart):\n" + "\n".join(parts) + "]"

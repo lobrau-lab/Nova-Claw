@@ -16,6 +16,7 @@ from core.process_watchdog import freeze_process_tree, resume_process_tree, term
 from core.semantic_cascade import (
     FastHashEmbedder,
     SemanticMemoizationCascade,
+    is_memoizable_query,
     normalize_text,
 )
 from skills.obsidian_brain import synthesize_obsidian_ideas
@@ -273,6 +274,7 @@ class SemanticCascadeAndWatchdogTests(unittest.TestCase):
             assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
             assistant.semantic_cascade.close()
             assistant.semantic_cascade = SemanticMemoizationCascade(db_path=tpath / "duel_sem.db")
+            assistant.cascade = None
             assistant.duel = DuelChallengeManager(state_path=tpath / "duel_stats.json")
 
             llm_calls = {"n": 0}
@@ -315,6 +317,32 @@ class SemanticCascadeAndWatchdogTests(unittest.TestCase):
             self.assertEqual(st["nova_intercepts"], 1)
             self.assertEqual(st["user_breakthroughs"], 2)
             self.assertEqual(st["false_intercepts_called"], 1)
+
+            # 5. Phase 2 regression: empty input, bare raw commands, and >280-char duel repeat guard
+            empty_out = assistant.process_command("   ", voice_output=False)
+            self.assertIn("Please enter a message", empty_out)
+            self.assertEqual(llm_calls["n"], 2)
+
+            bare_raw = assistant.process_command("/lookup raw", voice_output=False)
+            self.assertIn("Usage: `/lookup raw", bare_raw)
+            bare_urban_raw = assistant.process_command("/urban raw", voice_output=False)
+            self.assertIn("Usage: `/urban raw", bare_urban_raw)
+
+            long_prompt = "Explain why " + ("harmonic intermodulation distortion in nonlinear saturation " * 6)
+            self.assertGreater(len(long_prompt), 280)
+            b_long1 = assistant.process_command(long_prompt, voice_output=False)
+            self.assertIn("BREAKTHROUGH", b_long1)
+            self.assertEqual(llm_calls["n"], 3)
+            b_long2 = assistant.process_command(long_prompt, voice_output=False)
+            self.assertIn("DUEL INTERCEPT", b_long2)
+            self.assertEqual(llm_calls["n"], 3)
+
+            # 6. Phase 2 regression: active /lookup does not award a Duel Breakthrough or bloat history
+            before_bt = assistant.duel.stats()["user_breakthroughs"]
+            lk_out = assistant.process_command("/lookup serendipity", voice_output=False)
+            self.assertNotIn("BREAKTHROUGH", lk_out)
+            self.assertEqual(assistant.duel.stats()["user_breakthroughs"], before_bt)
+            self.assertEqual(assistant.history[-2]["content"], "/lookup serendipity")
             assistant.semantic_cascade.close()
 
 

@@ -19,7 +19,15 @@ class MacOSLookupTests(unittest.TestCase):
             self.assertTrue(len(thes) > 10)
 
             gloss = client.build_passive_gloss("The ephemeral serendipity of acoustic resonance")
-            self.assertIn("Passive macOS Dictionary/Thesaurus Reference", gloss)
+            self.assertIn("Passive macOS Dictionary Reference", gloss)
+            self.assertNotIn("thesaurus=", gloss)  # passive rows are definition-only (bloat trim)
+
+    def test_extract_key_terms_handles_unicode_words(self):
+        client = MacOSDictionaryLookup(enable_wiki=False)
+        if sys.platform == "darwin":
+            terms = client.extract_key_terms("A naïve café orchestration")
+            self.assertIn("naïve", terms)
+            self.assertIn("orchestration", terms)
 
     def test_lookup_card_and_enrichment_prompt(self):
         client = MacOSDictionaryLookup(enable_wiki=False)

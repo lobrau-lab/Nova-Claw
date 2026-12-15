@@ -12,16 +12,28 @@ class RepeatEscalatorTests(unittest.TestCase):
         self.assertEqual(esc.build_escalation_directive(prompt), "")
 
         esc.record_answer(prompt, "Resonance amplifies frequencies near a natural mode.")
-        self.assertTrue(esc.should_force_llm(prompt))
+        # Attempt 2 sits in the 0-token fast-path reframe window (mutate_fastpath_response),
+        # so it must NOT force the LLM yet; the directive still applies on LLM-bound turns.
+        self.assertFalse(esc.should_force_llm(prompt))
         d2 = esc.build_escalation_directive(prompt)
         self.assertIn("Repeat Attempt #2", d2)
         self.assertIn("Contrarian / Edge-Case Lens", d2)
         self.assertIn("Resonance amplifies frequencies", d2)
 
         esc.record_answer(prompt, "Contrarian take: uncontrolled resonance muddies mixes.")
+        self.assertTrue(esc.should_force_llm(prompt))
         d3 = esc.build_escalation_directive(prompt)
         self.assertIn("Repeat Attempt #3", d3)
         self.assertIn("Systems-Engineering Lens", d3)
+
+    def test_punctuation_and_case_variants_count_as_repeats(self):
+        esc = RepeatEscalator(enabled=True)
+        esc.record_answer("what is the capital of france", "Paris.")
+        # Same normalized prompt despite punctuation/case drift
+        self.assertEqual(esc.peek_count("What is the capital of France?"), 1)
+        self.assertFalse(esc.should_force_llm("What is the capital of France?"))
+        esc.record_answer("WHAT IS THE CAPITAL OF FRANCE", "Paris is the capital.")
+        self.assertTrue(esc.should_force_llm("what is the capital of france?!"))
 
     def test_fastpath_mutation_avoids_verbatim_self_plagiarism(self):
         esc = RepeatEscalator(enabled=True, force_llm_on_repeat=3)

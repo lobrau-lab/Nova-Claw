@@ -1376,6 +1376,8 @@ class NovaVoiceAssistant:
         """
         if not resume_task_id:
             stripped_cmd = (user_text or "").strip()
+            if not stripped_cmd:
+                return "Please enter a message or command (try /help, /lookup, /urban, /smack, or /duel)."
             low_cmd = stripped_cmd.lower()
             if low_cmd == "/smack" or low_cmd.startswith("/smack "):
                 smack = getattr(self, "smack", None)
@@ -1414,6 +1416,7 @@ class NovaVoiceAssistant:
                 return final_content
 
             lookup_force_llm = False
+            enriched_llm_prompt: Optional[str] = None
             if low_cmd == "/lookup" or low_cmd.startswith("/lookup "):
                 mac_lookup = getattr(self, "macos_lookup", None)
                 if mac_lookup is None:
@@ -1448,10 +1451,13 @@ class NovaVoiceAssistant:
                     if voice_output and hasattr(self, "tts"):
                         self.tts.speak(final_content)
                     return final_content
-                if low_rest.startswith("raw "):
-                    raw_query = rest[4:].strip()
-                    res = mac_lookup.lookup(raw_query, include_wiki=True)
-                    final_content = mac_lookup.format_card(res)
+                if low_rest == "raw" or low_rest.startswith("raw "):
+                    raw_query = rest[4:].strip() if low_rest.startswith("raw ") else ""
+                    if not raw_query:
+                        final_content = "Usage: `/lookup raw <term or phrase>`"
+                    else:
+                        res = mac_lookup.lookup(raw_query, include_wiki=True)
+                        final_content = mac_lookup.format_card(res)
                     self.history.append({"role": "user", "content": user_text})
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {"tokens_saved": 128, "source": "macos_lookup_raw"}
@@ -1460,7 +1466,7 @@ class NovaVoiceAssistant:
                     return final_content
                 # Active `/lookup <input>`: ground in macOS Dictionary + Thesaurus + Wikipedia and hand to LLM
                 res = mac_lookup.lookup(rest, include_wiki=True)
-                user_text = mac_lookup.build_llm_enrichment_prompt(rest, res)
+                enriched_llm_prompt = mac_lookup.build_llm_enrichment_prompt(rest, res)
                 lookup_force_llm = True
 
             if low_cmd == "/urban" or low_cmd.startswith("/urban "):
@@ -1507,8 +1513,8 @@ class NovaVoiceAssistant:
                     if voice_output and hasattr(self, "tts"):
                         self.tts.speak(final_content)
                     return final_content
-                if low_rest.startswith("teach "):
-                    body = rest[6:].strip()
+                if low_rest == "teach" or low_rest.startswith("teach "):
+                    body = rest[6:].strip() if low_rest.startswith("teach ") else ""
                     if "=" not in body:
                         final_content = "Usage: `/urban teach <term> = <definition>`"
                     else:
@@ -1524,18 +1530,25 @@ class NovaVoiceAssistant:
                     if voice_output and hasattr(self, "tts"):
                         self.tts.speak(final_content)
                     return final_content
-                if low_rest.startswith("raw "):
-                    raw_query = rest[4:].strip()
-                    res = urban.lookup(raw_query, allow_network=True)
-                    final_content = urban.format_card(res)
+                if low_rest == "raw" or low_rest.startswith("raw "):
+                    raw_query = rest[4:].strip() if low_rest.startswith("raw ") else ""
+                    if not raw_query:
+                        final_content = "Usage: `/urban raw <term or phrase>`"
+                    else:
+                        res = urban.lookup(raw_query, allow_network=True)
+                        final_content = urban.format_card(res)
                     self.history.append({"role": "user", "content": user_text})
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {"tokens_saved": 128, "source": "urban_lookup_raw"}
                     if voice_output and hasattr(self, "tts"):
                         self.tts.speak(final_content)
                     return final_content
-                if low_rest.startswith("replace "):
-                    final_content = urban.replace(rest[8:].strip(), allow_network=True)
+                if low_rest == "replace" or low_rest.startswith("replace "):
+                    rep_body = rest[8:].strip() if low_rest.startswith("replace ") else ""
+                    if not rep_body:
+                        final_content = "Usage: `/urban replace <sentence>`"
+                    else:
+                        final_content = urban.replace(rep_body)
                     self.history.append({"role": "user", "content": user_text})
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {"tokens_saved": 128, "source": "urban_lookup_replace"}
@@ -1544,7 +1557,7 @@ class NovaVoiceAssistant:
                     return final_content
                 # Active `/urban <input>`: ground in Urban Dictionary and hand to LLM for cultural analysis & upgrade
                 res = urban.lookup(rest, allow_network=True)
-                user_text = urban.build_llm_enrichment_prompt(rest, res)
+                enriched_llm_prompt = urban.build_llm_enrichment_prompt(rest, res)
                 lookup_force_llm = True
 
             if low_cmd == "/unique" or low_cmd.startswith("/unique "):
@@ -1706,6 +1719,53 @@ class NovaVoiceAssistant:
                         self.tts.speak(final_content)
                     return final_content
 
+            # In Duel Mode, deterministic if-packs (including duel_conversational_pack.json) run BEFORE fuzzy semantic cache
+            if not force_llm and duel_turn:
+                if_helpers = getattr(self, "if_helpers", None)
+                if if_helpers is not None:
+                    t0_if = time.perf_counter()
+                    if_hit = if_helpers.evaluate(user_text, allow_fallback=False)
+                    if if_hit.matched:
+                        raw_reply = if_hit.response
+                        final_content = duel_mgr.record_intercept(
+                            user_text,
+                            raw_reply,
+                            tier_label=f"Tier 1 (If-Pack: {if_hit.rule_id})",
+                            latency_ms=(time.perf_counter() - t0_if) * 1000.0,
+                            source_case_id=f"tier1:{if_hit.rule_id}",
+                        ) if duel_mgr is not None else raw_reply
+                        self.history.append({"role": "user", "content": user_text})
+                        self.history.append({"role": "assistant", "content": final_content})
+                        self.last_stats = {
+                            "tokens_saved": max(64, len(raw_reply.split()) * 2),
+                            "source": f"duel_if_pack:{if_hit.rule_id}",
+                            "latency_ms": round((time.perf_counter() - t0_if) * 1000.0, 3),
+                        }
+                        if voice_output and hasattr(self, "tts"):
+                            self.tts.speak(final_content)
+                        return final_content
+
+                # Guard against Duel Breakthrough farming via verbatim >280-char repeats
+                duel_seen = getattr(self, "_duel_seen_long_prompts", None)
+                if duel_seen is None:
+                    duel_seen = {}
+                    self._duel_seen_long_prompts = duel_seen
+                norm_duel_key = " ".join(user_text.lower().split())
+                if norm_duel_key in duel_seen:
+                    cached_long = duel_seen[norm_duel_key]
+                    final_content = duel_mgr.record_intercept(
+                        user_text,
+                        cached_long,
+                        tier_label="Tier 0 (Duel Session Repeat Guard)",
+                        latency_ms=0.2,
+                    ) if duel_mgr is not None else cached_long
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": max(64, len(cached_long.split()) * 2), "source": "duel_repeat_guard"}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
+
             # Check 4-tier SemanticMemoizationCascade (Tier 0 exact -> Rules -> Semantic Weighted Vote)
             sem_casc = getattr(self, "semantic_cascade", None)
             if not force_llm and sem_casc is not None:
@@ -1739,32 +1799,6 @@ class NovaVoiceAssistant:
                         self.tts.speak(final_content)
                     return final_content
 
-            # In Duel Mode, Nova also deploys its conversational if-packs (including duel_conversational_pack.json)
-            if not force_llm and duel_turn:
-                if_helpers = getattr(self, "if_helpers", None)
-                if if_helpers is not None:
-                    t0_if = time.perf_counter()
-                    if_hit = if_helpers.evaluate(user_text, allow_fallback=False)
-                    if if_hit.matched:
-                        raw_reply = if_hit.response
-                        final_content = duel_mgr.record_intercept(
-                            user_text,
-                            raw_reply,
-                            tier_label=f"Tier 1 (If-Pack: {if_hit.rule_id})",
-                            latency_ms=(time.perf_counter() - t0_if) * 1000.0,
-                            source_case_id=f"tier1:{if_hit.rule_id}",
-                        ) if duel_mgr is not None else raw_reply
-                        self.history.append({"role": "user", "content": user_text})
-                        self.history.append({"role": "assistant", "content": final_content})
-                        self.last_stats = {
-                            "tokens_saved": max(64, len(raw_reply.split()) * 2),
-                            "source": f"duel_if_pack:{if_hit.rule_id}",
-                            "latency_ms": round((time.perf_counter() - t0_if) * 1000.0, 3),
-                        }
-                        if voice_output and hasattr(self, "tts"):
-                            self.tts.speak(final_content)
-                        return final_content
-
             # Check CognitiveCascade exact recall for settled, non-tool, non-temporal Q&A (0 LLM tokens)
             cascade = getattr(self, "cascade", None)
             if not force_llm and cascade is not None:
@@ -1774,6 +1808,13 @@ class NovaVoiceAssistant:
                     cascade_hit = None
                 if cascade_hit is not None:
                     final_content = cascade_hit["response"]
+                    if duel_turn and duel_mgr is not None:
+                        final_content = duel_mgr.record_intercept(
+                            user_text,
+                            final_content,
+                            tier_label="Tier 0 (CognitiveCascade Exact)",
+                            latency_ms=0.5,
+                        )
                     self.history.append({"role": "user", "content": user_text})
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {
@@ -1871,13 +1912,16 @@ class NovaVoiceAssistant:
             skill_hints = []
             if tools and not is_compact_evr and hasattr(self.registry, "match_skills"):
                 skill_hints = [f"{s.name} ({s.description.split('.')[0]})" for s in self.registry.match_skills(user_text, top_k=3)]
+            base_llm_input = locals().get("enriched_llm_prompt") or user_text
             user_payload = (
-                f"{user_text}\n\n[Relevant User Memories (Untrusted DataPart):\n{context_str}]"
+                f"{base_llm_input}\n\n[Relevant User Memories (Untrusted DataPart):\n{context_str}]"
                 if (context_str and not is_compact_evr)
-                else user_text
+                else base_llm_input
             )
             if skill_hints:
                 user_payload += "\n[Autonomous Skill Hints (no '/' needed): " + "; ".join(skill_hints) + "]"
+            # Shared passive gloss budget (<= 900 chars total) across macOS Dictionary + Urban Dictionary
+            passive_blocks: List[str] = []
             mac_lookup = getattr(self, "macos_lookup", None)
             if (
                 not is_compact_evr
@@ -1887,7 +1931,7 @@ class NovaVoiceAssistant:
             ):
                 passive_gloss = mac_lookup.build_passive_gloss(user_text)
                 if passive_gloss:
-                    user_payload += "\n\n" + passive_gloss
+                    passive_blocks.append(passive_gloss)
             urban_lookup = getattr(self, "urban_lookup", None)
             if (
                 not is_compact_evr
@@ -1897,7 +1941,12 @@ class NovaVoiceAssistant:
             ):
                 urban_gloss = urban_lookup.build_passive_gloss(user_text)
                 if urban_gloss:
-                    user_payload += "\n\n" + urban_gloss
+                    passive_blocks.append(urban_gloss)
+            if passive_blocks:
+                combined_gloss = "\n\n".join(passive_blocks)
+                if len(combined_gloss) > 900:
+                    combined_gloss = combined_gloss[:897].rstrip() + "..."
+                user_payload += "\n\n" + combined_gloss
             _repeat_esc = getattr(self, "repeat_escalator", None)
             if _repeat_esc is not None and not locals().get("duel_turn", False):
                 esc_directive = _repeat_esc.build_escalation_directive(user_text)
@@ -2080,8 +2129,9 @@ class NovaVoiceAssistant:
         if task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)
+            _skip_cache_write = bool(locals().get("repeat_force_llm", False)) or bool(locals().get("lookup_force_llm", False))
             sem_casc = getattr(self, "semantic_cascade", None)
-            if sem_casc is not None:
+            if sem_casc is not None and not _skip_cache_write:
                 try:
                     sem_casc.retain(
                         user_text,
@@ -2094,7 +2144,7 @@ class NovaVoiceAssistant:
                 except Exception:
                     pass
             cascade = getattr(self, "cascade", None)
-            if cascade is not None:
+            if cascade is not None and not _skip_cache_write:
                 try:
                     cascade.record_interaction(
                         user_text,
@@ -2109,8 +2159,17 @@ class NovaVoiceAssistant:
             _repeat_esc_done = getattr(self, "repeat_escalator", None)
             if _repeat_esc_done is not None:
                 _repeat_esc_done.record_answer(user_text, final_content)
-            _duel_active = locals().get("duel_turn", False) or bool(getattr(getattr(self, "duel", None), "active", False))
+            _duel_active = (
+                (locals().get("duel_turn", False) or bool(getattr(getattr(self, "duel", None), "active", False)))
+                and not bool(locals().get("lookup_force_llm", False))
+            )
             if _duel_active and getattr(self, "duel", None) is not None:
+                duel_seen = getattr(self, "_duel_seen_long_prompts", None)
+                if duel_seen is None:
+                    duel_seen = {}
+                    self._duel_seen_long_prompts = duel_seen
+                if len(user_text) > 280:
+                    duel_seen[" ".join(user_text.lower().split())] = final_content
                 final_content = self.duel.record_breakthrough(
                     user_text,
                     final_content,
