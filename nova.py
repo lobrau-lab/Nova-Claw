@@ -200,31 +200,25 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
     act = (action or "list").lower()
     if act in ("list", "servers"):
         server_models = list_omlx_models()
+        print(f"\033[1;36m=== AVAILABLE MODELS ON THIS SYSTEM ({config.OMLX_URL}) ===\033[0m")
         if server_models:
-            print(f"\033[1;36m=== UNIVERSAL SERVER MODELS ({config.OMLX_URL}) ===\033[0m")
             for idx, entry in enumerate(server_models, 1):
                 mid = entry["id"]
                 mark = "★" if mid == config.DEFAULT_MODEL else " "
                 tag = f" [{entry['owned_by']}]"
                 print(f"  {mark} [{idx}] {mid}{tag}")
-            print()
-        print("\033[1;36m=== INFERENCE SERVERS ON DEVICE ===\033[0m")
+        else:
+            print("  (none discovered — start the universal server with `universal` or run discover_providers.py to scan local models)")
+        print("\n\033[1;36m=== INFERENCE SERVERS ON DEVICE ===\033[0m")
         for srv in discover_inference_servers():
             active_mark = "★" if srv["backend"] == config.MODEL_BACKEND else " "
-            models_str = ", ".join(srv["models"][:4]) if srv["models"] else "none"
+            models_str = ", ".join(srv["models"][:6]) if srv["models"] else "none"
             print(f"  {active_mark} [{srv['backend']:<8}] {srv['status']:<16} {srv['endpoint']} (models: {models_str})")
         if act == "servers":
             return
-        print("\n\033[1;36m=== MODEL CATALOG (EVR-native; archived entries are listed for reference only) ===\033[0m")
-        for key, info in config.MODEL_CATALOG.items():
-            marker = "★ ACTIVE" if info["repo_id"] == config.DEFAULT_MODEL else " "
-            archived = info.get("backend") not in config.VALID_MODEL_BACKENDS
-            suffix = " (ARCHIVED: archive/embedded-backends)" if archived else ""
-            print(f"  [{key:<8}] {info['repo_id']} {marker}{suffix}")
-            print(f"             • {info['description']}")
-            print(f"             • Auto-Tune: temp={info['temperature']}, top_p={info['top_p']}, ctx={info['max_context_tokens']}, kv_slots={info['kv_slots']}")
-        rec = recommend_best_model(goal="fastest_accurate")
-        print(f"\n\033[1;32m★ Recommended (fastest accurate):\033[0m {rec['recommended_model']} via {rec['recommended_backend']}")
+        if server_models:
+            rec = recommend_best_model(goal="fastest_accurate")
+            print(f"\n\033[1;32m★ Recommended (fastest accurate):\033[0m {rec['recommended_model']} via {rec['recommended_backend']}")
         return
 
     if act == "recommend":

@@ -20,3 +20,8 @@ session-*.md
 .env
 .DS_Store
 *.swp
+
+# Machine-specific discovered model lists & state
+providers.json
+local_models.json
+model_state.json

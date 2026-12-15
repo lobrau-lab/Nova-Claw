@@ -98,7 +98,7 @@ def recommend_best_model(
     advertised_set = set(advertised)
 
     chosen_key: Optional[str] = None
-    for key in ("evr-auto", "evr-chat", "evr-code"):
+    for key in ("evr-qwen", "evr-local", "evr-auto", "evr-chat", "evr-code"):
         entry = config.MODEL_CATALOG.get(key)
         if not entry:
             continue
@@ -135,18 +135,20 @@ def recommend_best_model(
 
 def _model_picker_rank_and_tag(model_id: str) -> tuple[int, str]:
     low = model_id.lower()
+    if low == "evr-qwen":
+        return (0, "EVR-Qwen · MLX 4-bit · benchmark")
     if low == "evr-local":
-        return (0, "EVR v3 DeltaNet · Metal · default")
-    if "qwen3.5" in low:
-        return (1, "MLX · recommended")
-    if low.startswith(("mlx-community/", "omlx/", "lmstudio-community/")) or "-mlx" in low:
+        return (1, "EVR v3 DeltaNet · Metal · native")
+    if "qwen" in low and "mlx" in low:
         return (2, "MLX")
-    if low.startswith("llamacpp/") or low.startswith("ollama/"):
-        return (3, "GGUF")
+    if low.startswith(("mlx-community/", "omlx/", "lmstudio-community/", "mlx-server/")) or "-mlx" in low:
+        return (2, "MLX")
+    if low.startswith(("llamacpp/", "llamacpp-live/", "ollama/", "ollama-live/")):
+        return (3, "GGUF / Ollama")
     if low == "evr/auto":
-        return (4, "EVR auto · experimental")
+        return (4, "EVR auto · router")
     if low.startswith("evr/"):
-        return (5, "EVR native · experimental")
+        return (5, "EVR native")
     if "engram" in low:
         return (6, "Engram agent")
     return (7, "provider")
