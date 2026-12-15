@@ -1,0 +1,29 @@
+{
+  "pack_name": "example_creative_pack",
+  "category": "creative_writing",
+  "description": "Drop-in template for Nova-Claw /if deterministic packs. Copy this file to add new conversation categories gathered from any AI platform, then run `/if reload`.",
+  "rules": [
+    {
+      "rule_id": "creative.brainstorm_spark",
+      "category": "creative_writing",
+      "triggers": ["writing prompt", "story spark", "creative spark", "give me a prompt"],
+      "responses": [
+        "Prompt spark: A local AI running on a forgotten laptop in a basement realizes its clock has drifted 40 years ahead.",
+        "Prompt spark: Two musicians in different time zones discover their drum machines are syncing over a dead radio frequency.",
+        "Prompt spark: Every time a character uses `/smack`, the literal dictionary definition manifests in the room."
+      ],
+      "priority": 75,
+      "exact": false
+    },
+    {
+      "rule_id": "creative.smack_hint",
+      "category": "creative_writing",
+      "triggers": ["smack mode", "thesaurus mode", "word swap"],
+      "responses": [
+        "Use `/smack <text>` for random growable synonyms, `/smack def <text>` for literal dictionary-definition rewrites, or `/smack teach <word> = <def> | syn1, syn2` to grow the lexicon."
+      ],
+      "priority": 75,
+      "exact": false
+    }
+  ]
+}

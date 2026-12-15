@@ -22,6 +22,8 @@ from core.workspace import validate_workspace_path, is_path_in_approved_workspac
 from core.harness import build_system_prompt, auto_tune_environment
 from core.static_router import StaticDecisionRouter, save_note_to_desktop
 from core.cognitive_cascade import CognitiveCascade
+from core.smack_thesaurus import SmackThesaurus
+from core.if_helpers import ConversationalIfEngine
 from core.tool_contracts import ToolContext
 from core.tool_loader import build_capability_registry
 from core.a2a_protocol import (
@@ -99,6 +101,8 @@ class NovaVoiceAssistant:
         self.controller = ComputerController()
         self.static_router = StaticDecisionRouter()
         self.cascade = CognitiveCascade()
+        self.smack = SmackThesaurus()
+        self.if_helpers = ConversationalIfEngine()
         self.capabilities = build_capability_registry()
         self.registry = SkillRegistry()
         self.author = SkillAuthor(registry=self.registry, store=self.memory)
@@ -635,6 +639,23 @@ class NovaVoiceAssistant:
                 "additionalProperties": False,
             },
             self._handle_cognitive_cascade,
+        ))
+        self.registry.register(Skill(
+            "smack_thesaurus",
+            "Creative writing growable thesaurus and literal-definition rewriter (`/smack`). Synonymizes text, expands words into dictionary definitions, defines words, or permanently teaches new words.",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["synonym", "definition", "define", "teach", "stats"]},
+                    "text": {"type": "string", "description": "Text to rewrite (for synonym or definition actions)"},
+                    "word": {"type": "string", "description": "Single word (for define or teach actions)"},
+                    "definition": {"type": "string", "description": "Definition string (for teach action)"},
+                    "synonyms": {"type": "array", "items": {"type": "string"}, "description": "Optional list of synonyms (for teach action)"},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            self._handle_smack_thesaurus,
         ))
         self._register_capability_skills()
         index_store = IndexStore()
@@ -1220,6 +1241,33 @@ class NovaVoiceAssistant:
             return json.dumps(hit or {"matched": False}, indent=2)
         return f"Error: unknown cognitive_cascade action '{action}'."
 
+    def _handle_smack_thesaurus(
+        self,
+        action: str,
+        text: str = "",
+        word: str = "",
+        definition: str = "",
+        synonyms: Optional[List[str]] = None,
+    ) -> str:
+        smack = getattr(self, "smack", None)
+        if smack is None:
+            smack = SmackThesaurus()
+            self.smack = smack
+        act = (action or "").strip().lower()
+        if act == "stats":
+            return json.dumps(smack.stats(), indent=2)
+        if act == "synonym":
+            return smack.rewrite(text, mode="synonym", learn=True)
+        if act == "definition":
+            return smack.rewrite(text, mode="definition", learn=True)
+        if act == "define":
+            return json.dumps(smack.lookup(word or text, learn=True), indent=2)
+        if act == "teach":
+            if not word or not definition:
+                return "Error: teach requires both 'word' and 'definition'."
+            return json.dumps(smack.learn_word(word, definition, synonyms), indent=2)
+        return f"Error: unknown smack_thesaurus action '{action}'."
+
     def _handle_computer_control(self, action: str, target: str = "", value: int = 50) -> str:
         if not self._approve_mac_action(action, target or str(value)):
             return f"Error: macOS action '{action}' requires interactive approval."
@@ -1260,6 +1308,34 @@ class NovaVoiceAssistant:
         4. Google A2A Agent-to-User structured response & trace recording.
         """
         if not resume_task_id:
+            stripped_cmd = (user_text or "").strip()
+            low_cmd = stripped_cmd.lower()
+            if low_cmd == "/smack" or low_cmd.startswith("/smack "):
+                smack = getattr(self, "smack", None)
+                if smack is None:
+                    smack = SmackThesaurus()
+                    self.smack = smack
+                final_content = smack.handle_command(stripped_cmd[6:].strip())
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "smack_thesaurus"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
+            if low_cmd == "/if" or low_cmd.startswith("/if "):
+                if_helpers = getattr(self, "if_helpers", None)
+                if if_helpers is None:
+                    if_helpers = ConversationalIfEngine()
+                    self.if_helpers = if_helpers
+                final_content = if_helpers.handle_command(stripped_cmd[3:].strip())
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "if_helpers"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
             if self._is_casual_request(user_text):
                 final_content = self._casual_response(user_text)
                 self.history.append({"role": "user", "content": user_text})
@@ -1467,14 +1543,19 @@ class NovaVoiceAssistant:
                 elif "notification" in low or "banner" in low:
                     ans = self._handle_computer_control("notify", user_text)
                 else:
-                    task_store.update_status(task_id, "PAUSED")
-                    ans = (
-                        f"Nova encountered an issue and paused the task. Resume with `claw continue {task_id}`. "
-                        f"Error: {e}"
-                    )
-                    if voice_output:
-                        self.tts.speak(ans)
-                    return ans
+                    if_helpers = getattr(self, "if_helpers", None)
+                    if_hit = if_helpers.evaluate(user_text, allow_fallback=False) if if_helpers is not None else None
+                    if if_hit is not None and if_hit.matched:
+                        ans = f"{if_hit.response} (offline if-helper)"
+                    else:
+                        task_store.update_status(task_id, "PAUSED")
+                        ans = (
+                            f"Nova encountered an issue and paused the task. Resume with `claw continue {task_id}`. "
+                            f"Error: {e}"
+                        )
+                        if voice_output:
+                            self.tts.speak(ans)
+                        return ans
                 task_store.update_status(task_id, "COMPLETE")
                 task_store.clear_agent_checkpoint(task_id)
                 if voice_output:
