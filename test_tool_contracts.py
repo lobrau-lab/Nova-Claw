@@ -249,6 +249,43 @@ class ToolContractTests(unittest.TestCase):
         self.assertIn("result-0", compacted[1]["content"])
         self.assertEqual(recent_calls, ["call-2", "call-3", "call-4"])
 
+    def test_select_definitions_skips_tools_for_pure_qa_and_caps_action_turns(self):
+        import os
+        from unittest.mock import patch
+
+        registry = SkillRegistry()
+        for name, desc in [
+            ("read_file", "Read a file from disk."),
+            ("write_file", "Write a file to disk."),
+            ("edit_file", "Edit a file in place."),
+            ("grep_content", "Search file contents."),
+            ("list_directory", "List files in a directory."),
+            ("run_terminal_command", "Run a shell command."),
+            ("search_index", "Search local index."),
+            ("obsidian_search", "Search Obsidian vault notes."),
+            ("vrchat_log", "Inspect VRChat logs."),
+            ("audio_probe", "Probe audio metadata."),
+            ("extra_a", "Unrelated tool A."),
+            ("extra_b", "Unrelated tool B."),
+            ("extra_c", "Unrelated tool C."),
+        ]:
+            registry.register(Skill(name=name, description=desc, parameters={"type": "object", "properties": {}}, handler=lambda: "ok"))
+
+        with patch.dict(os.environ, {"NOVA_EXPOSE_ALL_TOOLS": "0"}, clear=False):
+            qa_tools = registry.select_definitions("explain how kv cache works", intent="exploratory")
+            self.assertEqual(qa_tools, [])
+
+            obsidian_tools = registry.select_definitions("search my obsidian vault for metalforge", intent="explicit", max_tools=10)
+            obsidian_names = [t["function"]["name"] for t in obsidian_tools]
+            self.assertLessEqual(len(obsidian_names), 10)
+            self.assertIn("obsidian_search", obsidian_names)
+            self.assertIn("read_file", obsidian_names)
+            self.assertEqual(obsidian_names, sorted(obsidian_names))
+
+        with patch.dict(os.environ, {"NOVA_EXPOSE_ALL_TOOLS": "1"}, clear=False):
+            all_tools = registry.select_definitions("explain how kv cache works", intent="exploratory")
+            self.assertEqual(len(all_tools), 13)
+
 
 if __name__ == "__main__":
     unittest.main()

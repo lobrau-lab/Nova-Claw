@@ -51,6 +51,81 @@ class SkillRegistry:
     def list_definitions(self) -> List[Dict[str, Any]]:
         return [s.to_ollama_definition() for s in self._skills.values()]
 
+    # Stable, minimal core toolset for coding/workspace turns (kept sorted for KV prefix stability).
+    _CORE_TOOL_NAMES = (
+        "edit_file",
+        "grep_content",
+        "list_directory",
+        "read_file",
+        "run_terminal_command",
+        "search_index",
+        "write_file",
+    )
+
+    _ACTION_CUES = (
+        "open", "close", "quit", "run", "exec", "execute", "read", "write", "edit",
+        "patch", "fix", "build", "create", "delete", "remove", "search", "find",
+        "grep", "list", "inspect", "check", "verify", "test", "debug", "refactor",
+        "save", "note", "obsidian", "vault", "vrchat", "avatar", "blender", "audio",
+        "volume", "play", "pause", "screenshot", "notify", "todo", "memory", "fetch",
+        "url", "web", "online", "install", "plugin", "skill", "mcp", "ltx", "takeover",
+        "delegate", "subtask", "status", "health", "clean", "caches", "file", "folder",
+        "dir", "directory", "repo", "codebase", "git", "terminal", "shell", "command",
+        "generate", "story", "poem", "game", "sync", "import", "docx", "research",
+    )
+
+    def select_definitions(
+        self,
+        prompt: str,
+        intent: str = "",
+        max_tools: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Return a bounded, KV-cache-friendly subset of tool definitions for a turn.
+
+        - Pure Q&A / conversational turns with no action or workspace cues receive `[]`
+          so the model skips ~6,000 tokens of unused tool schemas.
+        - Action / coding turns receive a small, stable Core set plus top-K matched
+          domain skills (capped at `max_tools`).
+        - Set `NOVA_EXPOSE_ALL_TOOLS=1` to expose all registered tools.
+        """
+        if os.environ.get("NOVA_EXPOSE_ALL_TOOLS", "").strip().lower() in ("1", "true", "yes"):
+            return self.list_definitions()
+
+        import re as _re
+
+        text = (prompt or "").strip()
+        low = text.lower()
+        has_path_or_url = bool(
+            _re.search(r"(https?://|~/|/\w|\.\w{1,5}\b)", text)
+        )
+        has_action_cue = any(
+            _re.search(r"\b" + _re.escape(cue) + r"\b", low) is not None
+            for cue in self._ACTION_CUES
+        )
+
+        # Tier 0: pure conversational / conceptual Q&A -> 0 tool schemas.
+        if (
+            intent in ("exploratory", "evaluation", "trivial", "explicit", "")
+            and not has_path_or_url
+            and not has_action_cue
+        ):
+            return []
+
+        # Tier 1: stable Core set + top-K matched domain skills, sorted for KV prefix stability.
+        selected: Dict[str, Skill] = {}
+        for name in self._CORE_TOOL_NAMES:
+            skill = self._skills.get(name)
+            if skill is not None:
+                selected[name] = skill
+
+        budget = max(len(selected), int(max_tools))
+        for skill in self.match_skills(text, top_k=budget):
+            if len(selected) >= budget:
+                break
+            selected.setdefault(skill.name, skill)
+
+        return [selected[name].to_ollama_definition() for name in sorted(selected)]
+
     def match_skills(self, prompt: str, top_k: int = 3) -> List[Skill]:
         """Autonomously match relevant skills from natural-language intent without '/' commands."""
         import re as _re

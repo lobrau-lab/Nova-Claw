@@ -1325,8 +1325,13 @@ class NovaVoiceAssistant:
             if len(self.history) > 12:
                 self.history = self.history[-12:]
 
+            if hasattr(self.registry, "select_definitions"):
+                tools = self.registry.select_definitions(user_text, intent=assessment.intent.value)
+            else:
+                tools = self.registry.list_definitions()
+
             skill_hints = []
-            if not is_compact_evr and hasattr(self.registry, "match_skills"):
+            if tools and not is_compact_evr and hasattr(self.registry, "match_skills"):
                 skill_hints = [f"{s.name} ({s.description.split('.')[0]})" for s in self.registry.match_skills(user_text, top_k=3)]
             user_payload = (
                 f"{user_text}\n\n[Relevant User Memories (Untrusted DataPart):\n{context_str}]"
@@ -1344,7 +1349,11 @@ class NovaVoiceAssistant:
                 checkpoint=messages,
             )
 
-        tools = self.registry.list_definitions()
+        if resume_task_id:
+            if hasattr(self.registry, "select_definitions"):
+                tools = self.registry.select_definitions(user_text, intent=assessment.intent.value)
+            else:
+                tools = self.registry.list_definitions()
         for definition in tools:
             if definition["function"]["name"] == "edit_file":
                 definition["function"]["description"] += f" Profile guidance: {profile.edit_guidance}"
