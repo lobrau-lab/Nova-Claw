@@ -153,8 +153,6 @@ class MemoryManager:
         refresh context without requiring the model to invoke a tool.
         """
         low = (user_text or "").strip().lower()
-        if not history:
-            return True
         if any(kw in low for kw in CONTINUITY_TRIGGER_KEYWORDS):
             return True
         if len(history) >= 6:
@@ -167,22 +165,25 @@ class MemoryManager:
         history: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Automatically assembles both Short-Term and Long-Term memory pools
-        whenever `should_refresh_pools` triggers or a new turn starts.
+        Automatically assembles Short-Term and Long-Term memory pools when relevant
+        memories match or when `should_refresh_pools` triggers (continuity query /
+        deep session). Fresh unrelated turns stay clean with zero stale injection.
         """
         active_history = list(history or [])
-        if not active_history:
+        refresh = self.should_refresh_pools(user_text, active_history)
+        if not active_history and refresh:
             active_history = self.load_short_term_pool()
 
         short_term_lines = []
-        for msg in active_history[-6:]:
-            role = str(msg.get("role", "user")).upper()
-            content = " ".join(str(msg.get("content", "")).split())[:180]
-            if content:
-                short_term_lines.append(f"- [{role}] {content}")
+        if refresh:
+            for msg in active_history[-6:]:
+                role = str(msg.get("role", "user")).upper()
+                content = " ".join(str(msg.get("content", "")).split())[:180]
+                if content:
+                    short_term_lines.append(f"- [{role}] {content}")
 
         long_term_hits = self.store.search_memories(user_text, limit=3)
-        if not long_term_hits and self.should_refresh_pools(user_text, active_history):
+        if not long_term_hits and refresh:
             # Pull latest episodic entries if user asks "what have we been doing"
             with self.store.get_connection() as conn:
                 rows = conn.execute(
@@ -191,8 +192,7 @@ class MemoryManager:
                 long_term_hits = [dict(r) for r in rows]
 
         long_term_lines = [f"- [{m.get('category', 'general')}] {m.get('content', '')}" for m in long_term_hits]
-        refresh = self.should_refresh_pools(user_text, active_history)
-        markdown_tail = self.recall_tail(max_chars=2400) if refresh else self.recall_tail(max_chars=1200)
+        markdown_tail = self.recall_tail(max_chars=2400) if refresh else ""
         lt_chunks = self.search_lt_memory(user_text, limit=3) if refresh else []
 
         sections = []
