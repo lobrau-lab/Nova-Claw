@@ -227,6 +227,96 @@ class SemanticCascadeAndWatchdogTests(unittest.TestCase):
             self.assertIn("[MockSearch]", content)
             assistant.semantic_cascade.close()
 
+    def test_cascade_b_override_weighted_vote_pq_and_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "cb.db"
+            casc = SemanticMemoizationCascade(
+                embedder=FastHashEmbedder(dim=256),
+                hasher_mode="pq",
+                db_path=db,
+                tau=0.80,
+            )
+            # 1. PQ canonical hasher produces 16-hex-char (8-byte) codes
+            rec_llm = casc.retain("How do I configure local MLX memory?", "LLM draft answer", source="llm")
+            self.assertIsNotNone(rec_llm)
+            self.assertEqual(len(rec_llm.canonical_hash), 16)
+            int(rec_llm.canonical_hash, 16)  # valid hex
+
+            # 2. Human teach() overrides LLM answer and logs displaced answer in alternatives
+            rec_human = casc.teach("How do I configure local MLX memory?", "Verified human MLX config")
+            self.assertEqual(rec_human.answer, "Verified human MLX config")
+            self.assertEqual(rec_human.source, "human")
+            self.assertEqual(len(rec_human.alternatives), 1)
+            self.assertEqual(rec_human.alternatives[0]["answer"], "LLM draft answer")
+
+            # 3. Rule-first ordering beats semantic cache
+            casc.register_rule("mlx.rule", ["mlx memory"], lambda _q: "Deterministic Rule Answer")
+            r_rule = casc.lookup("How do I configure local MLX memory?")
+            # Exact cache (Tier 0) wins for exact match, rule wins for non-exact match
+            self.assertEqual(r_rule["tier_hit"], 0)
+            r_rule_para = casc.lookup("Please configure local mlx memory settings")
+            self.assertEqual(r_rule_para["tier_hit"], 2)
+            self.assertEqual(r_rule_para["answer"], "Deterministic Rule Answer")
+
+            # 4. mark_false_positive logs precision miss (0) and purges offending case
+            removed = casc.mark_false_positive(rec_human.id)
+            self.assertEqual(removed, 1)
+            self.assertEqual(casc.stats()["hit_precision"], 0.0)
+            self.assertEqual(len(casc.cases), 0)
+            casc.close()
+
+    def test_duel_mode_intercept_breakthrough_and_bad_revocation(self) -> None:
+        from core.duel_mode import DuelChallengeManager
+
+        with tempfile.TemporaryDirectory() as td:
+            tpath = Path(td)
+            assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
+            assistant.semantic_cascade.close()
+            assistant.semantic_cascade = SemanticMemoizationCascade(db_path=tpath / "duel_sem.db")
+            assistant.duel = DuelChallengeManager(state_path=tpath / "duel_stats.json")
+
+            llm_calls = {"n": 0}
+
+            def fake_chat(messages, tools=None, max_tokens=1024, temperature=0.2):
+                llm_calls["n"] += 1
+                return {"message": {"content": f"EVR MLX deep response #{llm_calls['n']}"}}
+
+            assistant.residency.chat = fake_chat
+
+            # Enable Duel Mode
+            on_msg = assistant.process_command("/duel on", voice_output=False)
+            self.assertIn("Duel Mode ON", on_msg)
+
+            # 1. Trope prompt -> intercepted by duel_conversational_pack.json at 0 LLM tokens
+            r1 = assistant.process_command("Are you going to take over the world like Skynet?", voice_output=False)
+            self.assertIn("DUEL INTERCEPT", r1)
+            self.assertEqual(llm_calls["n"], 0)
+            self.assertEqual(assistant.duel.stats()["nova_intercepts"], 1)
+
+            # 2. Rich novel prompt -> Breakthrough to EVR MLX (and retained)
+            novel_q = "Compare polyrhythmic 7 over 4 Euclidean percussion synthesis with formant-filtered FM bells"
+            r2 = assistant.process_command(novel_q, voice_output=False)
+            self.assertIn("BREAKTHROUGH", r2)
+            self.assertEqual(llm_calls["n"], 1)
+            self.assertEqual(assistant.duel.stats()["user_breakthroughs"], 1)
+
+            # 3. Repeating the exact same prompt -> Nova intercepts from Tier 0 cache at 0 LLM tokens
+            r3 = assistant.process_command(novel_q, voice_output=False)
+            self.assertIn("DUEL INTERCEPT", r3)
+            self.assertEqual(llm_calls["n"], 1)
+            self.assertEqual(assistant.duel.stats()["nova_intercepts"], 2)
+
+            # 4. Calling /duel bad revokes Nova's intercept point, purges cache, and re-runs EVR MLX
+            r4 = assistant.process_command("/duel bad", voice_output=False)
+            self.assertIn("INTERCEPT REVOKED", r4)
+            self.assertIn("EVR MLX deep response #2", r4)
+            self.assertEqual(llm_calls["n"], 2)
+            st = assistant.duel.stats()
+            self.assertEqual(st["nova_intercepts"], 1)
+            self.assertEqual(st["user_breakthroughs"], 2)
+            self.assertEqual(st["false_intercepts_called"], 1)
+            assistant.semantic_cascade.close()
+
 
 if __name__ == "__main__":
     unittest.main()

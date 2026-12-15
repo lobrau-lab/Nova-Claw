@@ -23,6 +23,7 @@ from core.harness import build_system_prompt, auto_tune_environment
 from core.static_router import StaticDecisionRouter, save_note_to_desktop
 from core.cognitive_cascade import CognitiveCascade
 from core.semantic_cascade import SemanticMemoizationCascade
+from core.duel_mode import DuelChallengeManager
 from core.smack_thesaurus import SmackThesaurus
 from core.if_helpers import ConversationalIfEngine
 from core.tool_contracts import ToolContext
@@ -104,6 +105,7 @@ class NovaVoiceAssistant:
         self.static_router = StaticDecisionRouter()
         self.cascade = CognitiveCascade()
         self.semantic_cascade = SemanticMemoizationCascade()
+        self.duel = DuelChallengeManager()
         self.smack = SmackThesaurus()
         self.if_helpers = ConversationalIfEngine()
         self.capabilities = build_capability_registry()
@@ -1431,8 +1433,79 @@ class NovaVoiceAssistant:
                     self.tts.speak(final_content)
                 return final_content
 
-            if self._is_casual_request(user_text):
+            duel_mgr = getattr(self, "duel", None)
+            duel_oneshot = False
+            if low_cmd == "/duel" or low_cmd.startswith("/duel "):
+                if duel_mgr is None:
+                    duel_mgr = DuelChallengeManager()
+                    self.duel = duel_mgr
+                rest = stripped_cmd[5:].strip()
+                low_rest = rest.lower()
+                if not rest or low_rest in ("help", "-h", "--help"):
+                    final_content = (
+                        "Duel Mode (`/duel`) — Co-Evolutionary LLM-Avoidance Challenge:\n"
+                        "  /duel on          — Enable Duel Mode (Nova tries to intercept at 0 LLM tokens; you try to force EVR MLX)\n"
+                        "  /duel off         — Disable Duel Mode\n"
+                        "  /duel <prompt>    — Run a single Duel turn without toggling persistent mode\n"
+                        "  /duel bad         — Call BS on a weak intercept (revokes Nova's point, purges bad cache, re-runs EVR MLX)\n"
+                        "  /duel stats       — Show Intercepts vs Breakthroughs scoreboard\n"
+                        "  /duel reset       — Reset Duel scoreboard"
+                    )
+                    self.last_stats = {"tokens_saved": 128, "source": "duel_command"}
+                    return final_content
+                if low_rest == "on":
+                    duel_mgr.active = True
+                    duel_mgr._save()
+                    self.last_stats = {"tokens_saved": 128, "source": "duel_command"}
+                    return "⚔️ Duel Mode ON. Nova will try to intercept your prompts at 0 LLM tokens (Exact -> Rules/If-Packs -> Semantic Vote). Write richer, more layered prompts to break through to EVR MLX — or call `/duel bad` if an intercept is weak."
+                if low_rest == "off":
+                    duel_mgr.active = False
+                    duel_mgr._save()
+                    self.last_stats = {"tokens_saved": 128, "source": "duel_command"}
+                    return "Duel Mode OFF. Scoreboard preserved (`/duel stats`)."
+                if low_rest == "stats":
+                    self.last_stats = {"tokens_saved": 128, "source": "duel_command"}
+                    return json.dumps(duel_mgr.stats(), indent=2)
+                if low_rest == "reset":
+                    duel_mgr.reset()
+                    self.last_stats = {"tokens_saved": 128, "source": "duel_command"}
+                    return "Duel Mode scoreboard reset to 0 – 0."
+                if low_rest == "bad":
+                    turn = duel_mgr.call_false_intercept()
+                    if not turn:
+                        return "No recent Duel intercept to contest."
+                    sem_casc = getattr(self, "semantic_cascade", None)
+                    purged = 0
+                    if sem_casc is not None:
+                        cid = turn.get("source_case_id")
+                        if cid and not str(cid).startswith("tier"):
+                            purged = sem_casc.mark_false_positive(str(cid))
+                        else:
+                            purged = sem_casc.mark_false_positive(str(turn.get("prompt", "")))
+                    prev_force = getattr(self, "_duel_force_llm", False)
+                    self._duel_force_llm = True
+                    try:
+                        rerun = self.process_command(str(turn["prompt"]), voice_output=voice_output, max_steps=max_steps)
+                    finally:
+                        self._duel_force_llm = prev_force
+                    return f"[⚖️ INTERCEPT REVOKED | purged={purged} | re-ran on EVR MLX]\n{rerun}"
+                # Otherwise treat `/duel <prompt>` as a one-shot duel turn
+                user_text = rest
+                duel_oneshot = True
+
+            duel_turn = bool((duel_mgr is not None and duel_mgr.active) or duel_oneshot)
+            force_llm = bool(getattr(self, "_duel_force_llm", False))
+
+            if not force_llm and self._is_casual_request(user_text):
+                t0_cas = time.perf_counter()
                 final_content = self._casual_response(user_text)
+                if duel_turn and duel_mgr is not None:
+                    final_content = duel_mgr.record_intercept(
+                        user_text,
+                        final_content,
+                        tier_label="Tier 0 (Casual Fast-Path)",
+                        latency_ms=(time.perf_counter() - t0_cas) * 1000.0,
+                    )
                 self.history.append({"role": "user", "content": user_text})
                 self.history.append({"role": "assistant", "content": final_content})
                 self.history = self.memory_manager.rollover_if_needed(self.history)
@@ -1442,10 +1515,18 @@ class NovaVoiceAssistant:
 
             # Check StaticDecisionRouter built-in deterministic helpers (saves compute/tokens)
             static_router = getattr(self, "static_router", None)
-            if static_router is not None:
+            if not force_llm and static_router is not None:
+                t0_sr = time.perf_counter()
                 route_hit = static_router.evaluate(user_text, controller=getattr(self, "controller", None))
                 if route_hit.get("matched"):
                     final_content = route_hit["response"]
+                    if duel_turn and duel_mgr is not None:
+                        final_content = duel_mgr.record_intercept(
+                            user_text,
+                            final_content,
+                            tier_label="Tier 1 (StaticDecisionRouter)",
+                            latency_ms=(time.perf_counter() - t0_sr) * 1000.0,
+                        )
                     self.history.append({"role": "user", "content": user_text})
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {"tokens_saved": route_hit.get("tokens_saved", 0), "source": "static_router"}
@@ -1453,15 +1534,24 @@ class NovaVoiceAssistant:
                         self.tts.speak(final_content)
                     return final_content
 
-            # Check 4-tier SemanticMemoizationCascade (Tier 0 exact -> Tier 1 semantic >= tau -> Tier 2 rules)
+            # Check 4-tier SemanticMemoizationCascade (Tier 0 exact -> Rules -> Semantic Weighted Vote)
             sem_casc = getattr(self, "semantic_cascade", None)
-            if sem_casc is not None:
+            if not force_llm and sem_casc is not None:
                 try:
                     sem_hit = sem_casc.lookup(user_text, enforce_memoizable=True)
                 except Exception:
                     sem_hit = None
                 if sem_hit is not None and sem_hit.get("answer"):
                     final_content = str(sem_hit["answer"])
+                    if duel_turn and duel_mgr is not None:
+                        tier_names = {0: "Tier 0 (Exact Cache)", 1: "Tier 2 (Semantic Vote)", 2: "Tier 1 (Cascade Rule)"}
+                        final_content = duel_mgr.record_intercept(
+                            user_text,
+                            final_content,
+                            tier_label=tier_names.get(int(sem_hit["tier_hit"]), f"Tier {sem_hit['tier_hit']}"),
+                            latency_ms=float(sem_hit.get("latency_ms", 0.0)),
+                            source_case_id=sem_hit.get("source_case_id"),
+                        )
                     self.history.append({"role": "user", "content": user_text})
                     self.history.append({"role": "assistant", "content": final_content})
                     self.last_stats = {
@@ -1474,9 +1564,35 @@ class NovaVoiceAssistant:
                         self.tts.speak(final_content)
                     return final_content
 
+            # In Duel Mode, Nova also deploys its conversational if-packs (including duel_conversational_pack.json)
+            if not force_llm and duel_turn:
+                if_helpers = getattr(self, "if_helpers", None)
+                if if_helpers is not None:
+                    t0_if = time.perf_counter()
+                    if_hit = if_helpers.evaluate(user_text, allow_fallback=False)
+                    if if_hit.matched:
+                        raw_reply = if_hit.response
+                        final_content = duel_mgr.record_intercept(
+                            user_text,
+                            raw_reply,
+                            tier_label=f"Tier 1 (If-Pack: {if_hit.rule_id})",
+                            latency_ms=(time.perf_counter() - t0_if) * 1000.0,
+                            source_case_id=f"tier1:{if_hit.rule_id}",
+                        ) if duel_mgr is not None else raw_reply
+                        self.history.append({"role": "user", "content": user_text})
+                        self.history.append({"role": "assistant", "content": final_content})
+                        self.last_stats = {
+                            "tokens_saved": max(64, len(raw_reply.split()) * 2),
+                            "source": f"duel_if_pack:{if_hit.rule_id}",
+                            "latency_ms": round((time.perf_counter() - t0_if) * 1000.0, 3),
+                        }
+                        if voice_output and hasattr(self, "tts"):
+                            self.tts.speak(final_content)
+                        return final_content
+
             # Check CognitiveCascade exact recall for settled, non-tool, non-temporal Q&A (0 LLM tokens)
             cascade = getattr(self, "cascade", None)
-            if cascade is not None:
+            if not force_llm and cascade is not None:
                 try:
                     cascade_hit = cascade.recall_exact(user_text)
                 except Exception:
@@ -1790,6 +1906,13 @@ class NovaVoiceAssistant:
                     )
                 except Exception:
                     pass
+            _duel_active = locals().get("duel_turn", False) or bool(getattr(getattr(self, "duel", None), "active", False))
+            if _duel_active and getattr(self, "duel", None) is not None:
+                final_content = self.duel.record_breakthrough(
+                    user_text,
+                    final_content,
+                    latency_ms=(time.time() - turn_started_at) * 1000.0,
+                )
 
         active_plan.finalize(success=task_completed)
         self.goal_manager.complete_goal(active_goal.goal_id, success=task_completed)

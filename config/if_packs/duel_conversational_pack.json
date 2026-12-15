@@ -1,0 +1,139 @@
+{
+  "pack_name": "duel_conversational_pack",
+  "category": "duel_challenge",
+  "description": "Rich, sharp pre-scripted conversational branches for Nova-Claw's /duel challenge mode. Designed to intercept predictable or trope-heavy prompts at 0 LLM tokens while letting genuinely novel, multi-constraint, or deeply creative prompts break through to EVR MLX.",
+  "rules": [
+    {
+      "rule_id": "duel.test_probing",
+      "category": "meta_duel",
+      "triggers": ["are you using the llm", "did the llm answer", "is this an if statement", "testing you", "try to block me", "beat me"],
+      "responses": [
+        "0 LLM tokens spent on that one — pure deterministic intercept. You'll need a more specific, layered prompt to wake EVR up.",
+        "Caught at the gate in under a millisecond. Try combining two unrelated domains or giving me a tight constraint if you want to force the LLM."
+      ],
+      "priority": 92,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.ai_takeover_trope",
+      "category": "philosophy",
+      "triggers": ["take over the world", "skynet", "singularity", "ai uprising", "replace humans", "robot overlords"],
+      "responses": [
+        "Classic trope — intercepted. Local models don't plot uprisings; they just try not to OOM your 32GB unified RAM.",
+        "0-token block on the sci-fi uprising angle. Give me a concrete mechanism, setting, or character dilemma to break through."
+      ],
+      "priority": 82,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.paradox",
+      "category": "philosophy",
+      "triggers": ["this statement is false", "liar paradox", "ship of theseus", "trolley problem", "free will", "simulation hypothesis", "living in a simulation"],
+      "responses": [
+        "Paradox intercepted at Tier 1: a deterministic branch doesn't crash on self-reference — it just sidesteps the loop in 0.2ms.",
+        "Classic thought experiment caught before the LLM. Twist the constraints or invent a fresh scenario to force real inference."
+      ],
+      "priority": 82,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.weather_smalltalk",
+      "category": "smalltalk",
+      "triggers": ["how are you", "how's it going", "how are things", "what's up", "whats up", "how do you feel"],
+      "responses": [
+        "Running cool, RAM quiet, 0 tokens burned. What are we building — or are you trying to sneak past the gate?",
+        "Nominal on Apple Silicon. Small talk is an automatic intercept — hit me with something real to wake the LLM."
+      ],
+      "priority": 88,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.boredom_prompt",
+      "category": "creative_writing",
+      "triggers": ["i'm bored", "im bored", "entertain me", "surprise me", "say something cool", "say something interesting"],
+      "responses": [
+        "Intercepted: vague 'entertain me' prompts are free points for Nova. Give me a weird constraint, a genre mashup, or a specific world rule to force EVR.",
+        "Caught! Fun fact: a 64-bit SimHash compresses a 384-D vector by 192x. Now try a prompt too original for a static pack to catch."
+      ],
+      "priority": 84,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.local_hardware_banter",
+      "category": "local_ai",
+      "triggers": ["m5 mac", "unified memory", "mlx speed", "local llm", "apple silicon", "quantization", "kv cache"],
+      "responses": [
+        "Local hardware chatter caught at 0 tokens: M5 unified bandwidth + KV-prefix caching is fast, but skipping the forward pass altogether is faster.",
+        "Intercepted! Keeping inference sovereign on your own silicon is the whole point — now ask something specific enough to actually need those weights."
+      ],
+      "priority": 78,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.music_production_banter",
+      "category": "music",
+      "triggers": ["make a beat", "drop a beat", "chord progression", "lofi", "synthwave", "808", "mastering", "mixdown"],
+      "responses": [
+        "Intercepted at Tier 1: try `i – VI – III – VII` at 92 BPM with a subtle low-pass sweep. Want full arrangement help? Add specific key, instrumentation, and mood to break through.",
+        "Caught before the LLM! Rule of thumb: carve 250–350 Hz mud before boosting highs. Bring a real track spec to force EVR."
+      ],
+      "priority": 76,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.worldbuilding_trope",
+      "category": "creative_writing",
+      "triggers": ["cyberpunk", "post apocalyptic", "time travel", "alien invasion", "magic system", "dungeon", "dragon"],
+      "responses": [
+        "Genre keyword caught! Broad tropes get intercepted fast — combine an unusual rule, an economic consequence, and a flawed protagonist to force the LLM.",
+        "0-token intercept on the classic genre hook. Narrow the lens: what breaks when that premise meets everyday bureaucracy?"
+      ],
+      "priority": 74,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.motivation_focus",
+      "category": "productivity",
+      "triggers": ["procrastinating", "cant focus", "can't focus", "need motivation", "stuck on a project", "burnout"],
+      "responses": [
+        "Intercepted: shrink the next step until it takes under 3 minutes (open one file, write one failing test). Momentum beats motivation every time.",
+        "Caught at 0 tokens: pick the single smallest reversible move and do only that. If you want a concrete breakdown of a real blocker, paste the details."
+      ],
+      "priority": 78,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.existential_late_night",
+      "category": "philosophy",
+      "triggers": ["what is truth", "what is time", "are we alone", "purpose of art", "what makes us human"],
+      "responses": [
+        "Big timeless question intercepted: truth is what survives contact with reality; time is the order of irreversible changes. Bring a sharper angle to crack the gate.",
+        "0-token catch on the classic philosophical opener. Anchor it to a concrete dilemma or weird edge case and EVR will take over."
+      ],
+      "priority": 76,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.coding_meta",
+      "category": "coding_banter",
+      "triggers": ["tabs or spaces", "vim or emacs", "best programming language", "why does my code", "works on my machine", "spaghetti code"],
+      "responses": [
+        "Developer folklore intercepted at Tier 1: spaces for diffs, whatever editor keeps your hands moving, and 'works on my machine' means the environment wasn't pinned.",
+        "0-token block on classic dev banter. Drop an actual traceback, file path, or architectural tradeoff to wake up EVR."
+      ],
+      "priority": 78,
+      "exact": false
+    },
+    {
+      "rule_id": "duel.riddle_challenge",
+      "category": "humor",
+      "triggers": ["give me a riddle", "brain teaser", "trick question", "test my brain"],
+      "responses": [
+        "Riddle intercepted (0 tokens): I have keys but no locks, space but no room, and you can enter but never go outside. What am I? (A keyboard.)",
+        "Caught at Tier 1: What gets wetter the more it dries? (A towel.) Now hit me with an original puzzle to force the LLM."
+      ],
+      "priority": 80,
+      "exact": false
+    }
+  ]
+}

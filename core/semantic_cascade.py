@@ -214,8 +214,52 @@ class SimHasher:
         return f"{sig:016x}"
 
 
+class PQCanonicalHasher:
+    """Cold-start Random Product Quantizer (M subspaces x K centroids -> M-byte hex code)."""
+
+    def __init__(self, dim: int, subspaces: int = 8, centroids: int = 16, seed: int = 1337) -> None:
+        if dim % subspaces != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by subspaces ({subspaces})")
+        self.dim = dim
+        self.subspaces = subspaces
+        self.sub_dim = dim // subspaces
+        self.centroids = centroids
+        rng = random.Random(seed)
+        self.codebooks: List[List[List[float]]] = []
+        for _ in range(subspaces):
+            cb = []
+            for _ in range(centroids):
+                v = [rng.gauss(0.0, 1.0) for _ in range(self.sub_dim)]
+                n = math.sqrt(sum(x * x for x in v)) or 1.0
+                cb.append([x / n for x in v])
+            self.codebooks.append(cb)
+
+    def hash_vec(self, vec: Sequence[float]) -> str:
+        codes: List[int] = []
+        for m in range(self.subspaces):
+            sub = vec[m * self.sub_dim:(m + 1) * self.sub_dim]
+            best_idx = 0
+            best_dist = float("inf")
+            for idx, centroid in enumerate(self.codebooks[m]):
+                d = sum((a - b) ** 2 for a, b in zip(sub, centroid))
+                if d < best_dist:
+                    best_dist = d
+                    best_idx = idx
+            codes.append(best_idx)
+        return "".join(f"{c:02x}" for c in codes)
+
+
+SOURCE_PRIORITY: Dict[str, int] = {"human": 3, "rule": 2, "llm": 1}
+
+
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return float(sum(x * y for x, y in zip(a, b)))
+
+
+def _jaccard(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> float:
+    sa, sb = set(tokens_a), set(tokens_b)
+    union = sa | sb
+    return (len(sa & sb) / len(union)) if union else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +281,7 @@ class CaseRecord:
     cost_saved: float = 0.0
     created_at: float = field(default_factory=time.time)
     aliases: List[str] = field(default_factory=list)
+    alternatives: List[Dict[str, Any]] = field(default_factory=list)
     u_orig: float = field(default_factory=random.random)
 
     def reservoir_key(self) -> float:
@@ -263,6 +308,9 @@ class SemanticMemoizationCascade:
         *,
         max_cases_k: int = 5000,
         tau: float = 0.85,
+        vote_threshold: float = 0.60,
+        top_k: int = 5,
+        hasher_mode: str = "simhash",
         compress_radius: float = 0.93,
         compress_at_fraction: float = 0.85,
         llm_ttl_seconds: float = 7 * 86400.0,
@@ -273,6 +321,8 @@ class SemanticMemoizationCascade:
         self.llm_fn = llm_fn
         self.K = max(1, int(max_cases_k))
         self.tau = float(tau)
+        self.vote_threshold = float(vote_threshold)
+        self.top_k = max(1, int(top_k))
         self.compress_radius = float(compress_radius)
         self.compress_at_fraction = float(compress_at_fraction)
         self.llm_ttl_seconds = float(llm_ttl_seconds)
@@ -281,7 +331,11 @@ class SemanticMemoizationCascade:
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self.hasher = SimHasher(dim=self.embedder.dim, num_bits=64, seed=42)
+        self.hasher = (
+            PQCanonicalHasher(dim=self.embedder.dim)
+            if hasher_mode == "pq"
+            else SimHasher(dim=self.embedder.dim, num_bits=64, seed=42)
+        )
         self.cases: Dict[str, CaseRecord] = {}
         self.exact_index: Dict[str, str] = {}  # sha256(norm) -> case_id
         self.hash_index: Dict[str, str] = {}   # canonical_simhash -> case_id
@@ -330,9 +384,13 @@ class SemanticMemoizationCascade:
                 cost_saved REAL NOT NULL DEFAULT 0.0,
                 created_at REAL NOT NULL,
                 aliases_json TEXT NOT NULL DEFAULT '[]',
+                alternatives_json TEXT NOT NULL DEFAULT '[]',
                 u_orig REAL NOT NULL
             );
         """)
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(cases)").fetchall()}
+        if "alternatives_json" not in cols:
+            self._conn.execute("ALTER TABLE cases ADD COLUMN alternatives_json TEXT NOT NULL DEFAULT '[]'")
         self._conn.commit()
 
     def _load_all(self) -> None:
@@ -373,6 +431,7 @@ class SemanticMemoizationCascade:
                 cost_saved=float(r["cost_saved"]),
                 created_at=float(r["created_at"]),
                 aliases=json.loads(r["aliases_json"] or "[]"),
+                alternatives=json.loads(r["alternatives_json"] or "[]"),
                 u_orig=float(r["u_orig"]),
             )
             self.cases[case.id] = case
@@ -383,8 +442,8 @@ class SemanticMemoizationCascade:
             """
             INSERT OR REPLACE INTO cases
             (id, raw_input, normalized_input, embedding_json, canonical_hash, intent_label,
-             answer, source, embedder_version, hit_count, cost_saved, created_at, aliases_json, u_orig)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             answer, source, embedder_version, hit_count, cost_saved, created_at, aliases_json, alternatives_json, u_orig)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 case.id,
@@ -400,6 +459,7 @@ class SemanticMemoizationCascade:
                 case.cost_saved,
                 case.created_at,
                 json.dumps(case.aliases),
+                json.dumps(case.alternatives),
                 case.u_orig,
             ),
         )
@@ -476,31 +536,70 @@ class SemanticMemoizationCascade:
                 self._persist_case(case)
                 return self._record_hit(0, case.answer, 1.0, case.id, t0)
 
-        # Tier 1: Semantic nearest-neighbor cache (strict threshold + polarity guard)
-        emb = self.embedder.encode_one(query)
-        best_id, best_sim = self._nearest(emb)
-        if best_id is not None and best_sim >= self.tau:
-            case = self.cases[best_id]
-            if has_intent_conflict(query, case.raw_input):
-                self.stats_data["conflicts_blocked"] += 1
-            else:
-                case.hit_count += 1
-                case.cost_saved += 0.01
-                self._persist_case(case)
-                self.stats_data["tier1_sims"].append(best_sim)
-                if self.verifier is not None:
-                    self.stats_data["precision_samples"].append(1 if self.verifier(query, case.answer) else 0)
-                return self._record_hit(1, case.answer, best_sim, case.id, t0)
-
-        # Tier 2: Rule / intent library
+        # Tier 1: Rule / intent library FIRST (deterministic rules beat fuzzy semantic cache)
         rule_ans = self._match_rule(query)
         if rule_ans is not None:
             return self._record_hit(2, rule_ans, 1.0, "tier2:rule", t0)
 
+        # Tier 2: Semantic top-k weighted vote (hybrid cosine + Jaccard, source priority, polarity guard)
+        emb = self.embedder.encode_one(query)
+        vote = self._semantic_vote(query, norm, emb)
+        if vote is not None:
+            winner_ans, best_sim, winner_case, _margin = vote
+            winner_case.hit_count += 1
+            winner_case.cost_saved += 0.01
+            self._persist_case(winner_case)
+            self.stats_data["tier1_sims"].append(best_sim)
+            if self.verifier is not None:
+                self.stats_data["precision_samples"].append(1 if self.verifier(query, winner_ans) else 0)
+            return self._record_hit(1, winner_ans, best_sim, winner_case.id, t0)
+
         return None
 
+    def _semantic_vote(
+        self,
+        query: str,
+        norm: str,
+        emb: Sequence[float],
+    ) -> Optional[Tuple[str, float, CaseRecord, float]]:
+        q_tokens = norm.split()
+        candidates: List[Tuple[CaseRecord, float, float]] = []
+        for case in self.cases.values():
+            if self._is_expired(case):
+                continue
+            cos_sim = _dot(emb, case.embedding)
+            jac = _jaccard(q_tokens, case.normalized_input.split())
+            hybrid = 0.7 * cos_sim + 0.3 * jac
+            score = max(cos_sim, hybrid)
+            if score < self.tau:
+                continue
+            if has_intent_conflict(query, case.raw_input):
+                self.stats_data["conflicts_blocked"] += 1
+                continue
+            weight = score * (1.0 + case.hit_count) * SOURCE_PRIORITY.get(case.source, 1)
+            candidates.append((case, score, weight))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: -item[2])
+        top = candidates[: self.top_k]
+        answer_weight: Dict[str, float] = defaultdict(float)
+        answer_best: Dict[str, Tuple[float, CaseRecord]] = {}
+        for case, score, weight in top:
+            answer_weight[case.answer] += weight
+            if case.answer not in answer_best or score > answer_best[case.answer][0]:
+                answer_best[case.answer] = (score, case)
+        total_w = sum(answer_weight.values())
+        if total_w <= 0.0:
+            return None
+        winner_ans, winner_w = max(answer_weight.items(), key=lambda kv: kv[1])
+        margin = winner_w / total_w
+        if margin < self.vote_threshold:
+            return None
+        best_sim, winner_case = answer_best[winner_ans]
+        return winner_ans, best_sim, winner_case, margin
+
     def answer(self, query: str, allow_llm: bool = True) -> Dict[str, Any]:
-        """Full 4-tier cascade: Tier 0 -> Tier 1 -> Tier 2 -> Tier 3 (LLM) -> Retain."""
+        """Full 4-tier cascade: Tier 0 -> Rules -> Semantic Weighted Vote -> Tier 3 (LLM) -> Retain."""
         t0 = time.perf_counter()
         hit = self.lookup(query, enforce_memoizable=False)
         if hit is not None:
@@ -524,20 +623,36 @@ class SemanticMemoizationCascade:
         enforce_memoizable: bool = False,
         tools_used: Sequence[str] = (),
     ) -> Optional[CaseRecord]:
-        """Write a case back with SimHash alias merging, hard cap K, and CNN compression."""
+        """Write a case back with source-priority override, dispute logging, SimHash/PQ alias merge, and cap K."""
         if enforce_memoizable and not is_memoizable_query(raw_input, tools_used=tools_used):
             return None
         norm = normalize_text(raw_input)
-        if not norm or not (answer_text or "").strip():
+        clean_ans = (answer_text or "").strip()[:8000]
+        if not norm or not clean_ans:
             return None
 
         h = norm_sha256(raw_input)
         if h in self.exact_index and self.exact_index[h] in self.cases:
             existing = self.cases[self.exact_index[h]]
-            if source == "human":
-                existing.answer = answer_text.strip()
-                existing.source = "human"
-                existing.intent_label = intent or existing.intent_label
+            if existing.answer != clean_ans:
+                if SOURCE_PRIORITY.get(source, 1) > SOURCE_PRIORITY.get(existing.source, 1):
+                    existing.alternatives.append({
+                        "answer": existing.answer,
+                        "source": existing.source,
+                        "hits": existing.hit_count,
+                        "replaced_at": time.time(),
+                    })
+                    existing.answer = clean_ans
+                    existing.source = source
+                    existing.intent_label = intent or existing.intent_label
+                    existing.created_at = time.time()
+                else:
+                    existing.alternatives.append({
+                        "answer": clean_ans,
+                        "source": source,
+                        "hits": 1,
+                        "recorded_at": time.time(),
+                    })
             existing.hit_count += 1
             self._persist_case(existing)
             return existing
@@ -545,12 +660,10 @@ class SemanticMemoizationCascade:
         emb = self.embedder.encode_one(raw_input)
         canonical = self.hasher.hash_vec(emb)
 
-        # Canonical semantic hash collision -> merge into aliases if compatible answer & no conflict
+        # Canonical hash collision -> merge ONLY when answers match & no polarity conflict
         if canonical in self.hash_index and self.hash_index[canonical] in self.cases:
             existing = self.cases[self.hash_index[canonical]]
-            if not has_intent_conflict(raw_input, existing.raw_input) and (
-                existing.answer == answer_text.strip() or source == "llm"
-            ):
+            if not has_intent_conflict(raw_input, existing.raw_input) and existing.answer == clean_ans:
                 if raw_input != existing.raw_input and raw_input not in existing.aliases:
                     existing.aliases.append(raw_input)
                 existing.hit_count += 1
@@ -598,6 +711,11 @@ class SemanticMemoizationCascade:
             self._delete_case_db(case.id)
             return 1
         return 0
+
+    def mark_false_positive(self, query_or_id: str) -> int:
+        """Record a verified precision miss and purge the offending case."""
+        self.stats_data["precision_samples"].append(0)
+        return self.purge(query_or_id)
 
     def _evict_if_needed(self) -> None:
         while len(self.cases) > self.K:
