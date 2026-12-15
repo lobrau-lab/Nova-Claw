@@ -132,6 +132,8 @@ class NovaVoiceAssistant:
 
     def reset_history(self) -> None:
         self.history = []
+        if hasattr(self, "memory_manager") and hasattr(self.memory_manager, "save_short_term_pool"):
+            self.memory_manager.save_short_term_pool([])
 
     def get_agent_card(self) -> Dict[str, Any]:
         """Returns the Google A2A-compliant AgentCard (/.well-known/agent.json)."""
@@ -147,6 +149,25 @@ class NovaVoiceAssistant:
     @staticmethod
     def _casual_response(text: str) -> str:
         return "You're welcome!" if text.strip().lower().startswith(("thanks", "thank you")) else "Hello! I'm ready to help."
+
+    @staticmethod
+    def _unwrap_json_response(text: str) -> str:
+        """Unwrap accidental ```json {"response": "..."}``` wrappers into plain text."""
+        raw = (text or "").strip()
+        if not raw:
+            return raw
+        candidate = raw
+        m = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+        if m:
+            candidate = m.group(1).strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                obj = json.loads(candidate)
+                if isinstance(obj, dict) and set(obj.keys()) == {"response"} and isinstance(obj["response"], str):
+                    return obj["response"].strip()
+            except Exception:
+                pass
+        return raw
 
     def _register_default_skills(self) -> None:
         # 1. Computer Control & App Takeover Tool
@@ -1340,7 +1361,7 @@ class NovaVoiceAssistant:
             tool_calls = msg.get("tool_calls", [])
 
             if not tool_calls:
-                final_content = msg.get("content", "").strip()
+                final_content = self._unwrap_json_response(msg.get("content", "").strip())
                 if not final_content:
                     final_content = (
                         f"Nova returned an empty response, so task completion is unconfirmed. Task ID: {task_id}\n"
