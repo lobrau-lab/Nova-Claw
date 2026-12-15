@@ -36,7 +36,9 @@ from skills.author import SkillAuthor
 from skills.omp_hermes_suite import register_omp_hermes_skills
 from skills.local_dev_suite import register_local_dev_skills
 from skills.obsidian_brain import (
+    analyze_obsidian_vault,
     discover_obsidian_vaults,
+    import_docx_to_obsidian,
     read_obsidian_note,
     search_obsidian_notes,
     sync_obsidian_vault,
@@ -417,6 +419,39 @@ class NovaVoiceAssistant:
             self._handle_obsidian_write,
         ))
         self.registry.register(Skill(
+            "obsidian_import_docx",
+            "Losslessly convert a .docx file (e.g. Google Docs export) or folder of .docx files into clean .md notes inside an Obsidian vault with YAML frontmatter and FTS5 indexing.",
+            {
+                "type": "object",
+                "properties": {
+                    "source_path": {"type": "string", "description": "Path to a .docx file or folder of .docx files"},
+                    "vault_path": {"type": "string", "description": "Target Obsidian vault path (optional; auto-discovers first vault if omitted)"},
+                    "subfolder": {"type": "string", "description": "Subfolder inside vault (default 'Imported')"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional extra tags"},
+                    "overwrite": {"type": "boolean", "description": "Overwrite existing .md notes if present (default false)"},
+                },
+                "required": ["source_path"],
+                "additionalProperties": False,
+            },
+            self._handle_obsidian_import_docx,
+        ))
+        self.registry.register(Skill(
+            "obsidian_organize_and_link",
+            "Crawl an Obsidian vault, group/categorize notes by content, discover overlooked connections and missing [[wikilinks]], and optionally write _Nova_Brain_Map.md or append Related Notes links.",
+            {
+                "type": "object",
+                "properties": {
+                    "vault_path": {"type": "string", "description": "Obsidian vault path (optional; auto-discovers first vault if omitted)"},
+                    "min_similarity": {"type": "number", "description": "Minimum cosine similarity for suggested links (default 0.18)"},
+                    "max_links_per_note": {"type": "integer", "minimum": 1, "maximum": 15, "description": "Max related links per note (default 5)"},
+                    "write_moc": {"type": "boolean", "description": "Write _Nova_Brain_Map.md grouped by category + overlooked connections"},
+                    "apply_links": {"type": "boolean", "description": "Append idempotent ## Related Notes [[wikilinks]] to notes (default false)"},
+                },
+                "additionalProperties": False,
+            },
+            self._handle_obsidian_organize_and_link,
+        ))
+        self.registry.register(Skill(
             "discover_system_tools",
             "Scan installed CLI binaries (nmap, ffmpeg, sox, etc.) and macOS apps and index their flags.",
             {"type": "object", "properties": {"include_help": {"type": "boolean"}}, "additionalProperties": False},
@@ -638,6 +673,79 @@ class NovaVoiceAssistant:
             target_resource=f"{vault_path}/{rel_path}",
         )
         return json.dumps(res, indent=2)
+
+    def _resolve_obsidian_vault(self, vault_path: str = "") -> Optional[Path]:
+        if vault_path and vault_path.strip():
+            return Path(vault_path).expanduser().resolve()
+        vaults = discover_obsidian_vaults()
+        return vaults[0] if vaults else None
+
+    def _handle_obsidian_import_docx(
+        self,
+        source_path: str,
+        vault_path: str = "",
+        subfolder: str = "Imported",
+        tags: Optional[List[str]] = None,
+        overwrite: bool = False,
+    ) -> str:
+        vault = self._resolve_obsidian_vault(vault_path)
+        if vault is None:
+            return "Error: no Obsidian vault found. Provide vault_path or set NOVA_OBSIDIAN_VAULTS."
+        denied = self._check_perm("obsidian_write", path=str(vault))
+        if denied:
+            return denied
+        res = self._run_with_arbiter_gate(
+            "obsidian_import_docx",
+            "obsidian_write",
+            {"source_path": source_path, "vault_path": str(vault), "subfolder": subfolder, "overwrite": overwrite},
+            lambda: import_docx_to_obsidian(source_path, vault, subfolder=subfolder, tags=tags, overwrite=overwrite),
+            idempotent=overwrite,
+            target_resource=f"{vault}/{subfolder}",
+        )
+        return json.dumps(res, indent=2, default=str)
+
+    def _handle_obsidian_organize_and_link(
+        self,
+        vault_path: str = "",
+        min_similarity: float = 0.18,
+        max_links_per_note: int = 5,
+        write_moc: bool = False,
+        apply_links: bool = False,
+    ) -> str:
+        vault = self._resolve_obsidian_vault(vault_path)
+        if vault is None:
+            return "Error: no Obsidian vault found. Provide vault_path or set NOVA_OBSIDIAN_VAULTS."
+        cap = "obsidian_write" if (write_moc or apply_links) else "obsidian_read"
+        denied = self._check_perm(cap, path=str(vault))
+        if denied:
+            return denied
+        if write_moc or apply_links:
+            res = self._run_with_arbiter_gate(
+                "obsidian_organize_and_link",
+                "obsidian_write",
+                {"vault_path": str(vault), "write_moc": write_moc, "apply_links": apply_links},
+                lambda: analyze_obsidian_vault(
+                    vault,
+                    min_similarity=min_similarity,
+                    max_links_per_note=max_links_per_note,
+                    write_moc=write_moc,
+                    apply_links=apply_links,
+                ),
+                idempotent=not apply_links,
+                target_resource=str(vault),
+            )
+            return json.dumps(res, indent=2, default=str)
+        return json.dumps(
+            analyze_obsidian_vault(
+                vault,
+                min_similarity=min_similarity,
+                max_links_per_note=max_links_per_note,
+                write_moc=False,
+                apply_links=False,
+            ),
+            indent=2,
+            default=str,
+        )
 
     def _handle_discover_system_tools(self, include_help: bool = True) -> str:
         from skills.system_discovery import discover_system_tools

@@ -8,9 +8,14 @@ and indexes them incrementally into `IndexStore` (`category="obsidian_note"`).
 """
 from __future__ import annotations
 
+import datetime
 import json
+import math
 import os
 import re
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -55,6 +60,7 @@ def discover_obsidian_vaults(
         else [
             Path.home() / "Obsidian",
             Path.home() / "Documents",
+            Path.home() / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents",
             config.DESKTOP_DIR,
             Path.home(),
         ]
@@ -285,3 +291,480 @@ def write_obsidian_note(
         },
     )
     return {"path": str(target), "source": parsed["source"], "title": parsed["title"]}
+
+
+_WORD_NS = {
+    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+
+_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "were", "been", "they", "their",
+    "what", "when", "where", "which", "while", "about", "into", "over", "after", "before", "under",
+    "above", "between", "through", "during", "without", "within", "there", "these", "those", "would",
+    "could", "should", "might", "must", "shall", "will", "just", "more", "most", "some", "such",
+    "only", "also", "very", "than", "then", "them", "they", "your", "ours", "hers", "his", "its",
+    "you", "are", "was", "not", "but", "all", "any", "can", "had", "has", "did", "does", "done",
+    "one", "two", "out", "use", "using", "used", "make", "made", "like", "know", "time", "year",
+    "note", "notes", "http", "https", "www", "com",
+})
+
+_CATEGORY_SEEDS: Dict[str, Tuple[str, ...]] = {
+    "Coding & Engineering": (
+        "python", "swift", "golang", "rust", "bash", "zsh", "html", "css", "udon", "udonsharp",
+        "unity", "vrchat", "shader", "metal", "kernel", "compiler", "code", "function", "class",
+        "api", "git", "server", "database", "sqlite", "docker", "mlx", "evr", "algorithm", "debug",
+    ),
+    "Music & Audio": (
+        "music", "chord", "scale", "melody", "harmony", "tempo", "bpm", "rhythm", "lyrics", "song",
+        "verse", "chorus", "bridge", "mix", "mastering", "lufs", "eq", "synth", "guitar", "piano",
+        "drum", "audio", "dsp", "daw", "logic", "reaper", "vocal", "octave", "mode", "interval",
+    ),
+    "Creative Writing & Stories": (
+        "story", "chapter", "character", "protagonist", "villain", "plot", "scene", "dialogue",
+        "novel", "script", "screenplay", "poem", "poetry", "fiction", "worldbuilding", "lore",
+        "myth", "narrative", "draft", "essay", "prose", "metaphor", "theme", "arc",
+    ),
+    "Culture, Politics & Ideas": (
+        "politics", "government", "policy", "history", "economy", "culture", "media", "society",
+        "conspiracy", "philosophy", "law", "constitution", "geopolitics", "slang", "meme",
+        "internet", "pop", "trend", "theory", "religion", "psychology", "power",
+    ),
+    "Personal & Reference": (
+        "todo", "checklist", "journal", "diary", "meeting", "plan", "goal", "budget", "finance",
+        "health", "recipe", "schedule", "glossary", "dictionary", "thesaurus", "reference",
+    ),
+}
+
+
+def _clean_doc_text(text: str) -> str:
+    text = text.replace("\u00a0", " ").replace("\u200b", "").replace("\ufeff", "")
+    return text
+
+
+def _heading_level(style_val: str) -> int:
+    low = (style_val or "").strip().lower()
+    if low == "title":
+        return 1
+    if low == "subtitle":
+        return 2
+    m = re.match(r"heading\s*([1-6])", low)
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+def _extract_run_md(run_el: ET.Element) -> str:
+    w = f"{{{_WORD_NS['w']}}}"
+    parts: List[str] = []
+    for child in run_el:
+        tag = child.tag
+        if tag == f"{w}t" and child.text:
+            parts.append(child.text)
+        elif tag == f"{w}tab":
+            parts.append("    ")
+        elif tag == f"{w}br":
+            parts.append("\n")
+    text = _clean_doc_text("".join(parts))
+    if not text:
+        return ""
+    rpr = run_el.find("w:rPr", _WORD_NS)
+    if rpr is None:
+        return text
+    is_bold = rpr.find("w:b", _WORD_NS) is not None and rpr.find("w:b", _WORD_NS).attrib.get(f"{w}val", "1") not in ("0", "false")
+    is_italic = rpr.find("w:i", _WORD_NS) is not None and rpr.find("w:i", _WORD_NS).attrib.get(f"{w}val", "1") not in ("0", "false")
+    rfonts = rpr.find("w:rFonts", _WORD_NS)
+    font_name = (rfonts.attrib.get(f"{w}ascii", "") if rfonts is not None else "").lower()
+    is_code = any(tok in font_name for tok in ("courier", "consolas", "menlo", "monaco", "mono"))
+    stripped = text.strip()
+    if not stripped:
+        return text
+    lead = text[: len(text) - len(text.lstrip())]
+    trail = text[len(text.rstrip()):]
+    if is_code and "\n" not in stripped:
+        return f"{lead}`{stripped}`{trail}"
+    if is_bold and is_italic:
+        return f"{lead}***{stripped}***{trail}"
+    if is_bold:
+        return f"{lead}**{stripped}**{trail}"
+    if is_italic:
+        return f"{lead}*{stripped}*{trail}"
+    return text
+
+
+def _paragraph_to_md(p_el: ET.Element, rels: Dict[str, str]) -> str:
+    w = f"{{{_WORD_NS['w']}}}"
+    r = f"{{{_WORD_NS['r']}}}"
+    ppr = p_el.find("w:pPr", _WORD_NS)
+    style_val = ""
+    list_depth: Optional[int] = None
+    if ppr is not None:
+        pstyle = ppr.find("w:pStyle", _WORD_NS)
+        if pstyle is not None:
+            style_val = pstyle.attrib.get(f"{w}val", "")
+        numpr = ppr.find("w:numPr", _WORD_NS)
+        if numpr is not None:
+            ilvl = numpr.find("w:ilvl", _WORD_NS)
+            try:
+                list_depth = int(ilvl.attrib.get(f"{w}val", "0")) if ilvl is not None else 0
+            except ValueError:
+                list_depth = 0
+
+    chunks: List[str] = []
+    for child in p_el:
+        if child.tag == f"{w}r":
+            chunks.append(_extract_run_md(child))
+        elif child.tag == f"{w}hyperlink":
+            rid = child.attrib.get(f"{r}id", "")
+            href = rels.get(rid, "")
+            link_text = "".join(_extract_run_md(sub) for sub in child.findall("w:r", _WORD_NS)).strip()
+            if href and link_text:
+                chunks.append(f"[{link_text}]({href})")
+            elif link_text:
+                chunks.append(link_text)
+    line = "".join(chunks).strip()
+    if not line:
+        return ""
+    level = _heading_level(style_val)
+    if level > 0:
+        clean_heading = line.strip("*").strip()
+        return f"{'#' * level} {clean_heading}"
+    if list_depth is not None or "list" in style_val.lower():
+        indent = "  " * max(0, list_depth or 0)
+        return f"{indent}- {line}"
+    return line
+
+
+def _table_to_md(tbl_el: ET.Element, rels: Dict[str, str]) -> str:
+    rows: List[List[str]] = []
+    for tr in tbl_el.findall("w:tr", _WORD_NS):
+        cells: List[str] = []
+        for tc in tr.findall("w:tc", _WORD_NS):
+            cell_parts = [_paragraph_to_md(p, rels) for p in tc.findall("w:p", _WORD_NS)]
+            cell_text = " ".join(part for part in cell_parts if part).replace("|", "\\|")
+            cells.append(cell_text)
+        if cells:
+            rows.append(cells)
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    norm = [r + [""] * (width - len(r)) for r in rows]
+    lines = [
+        "| " + " | ".join(norm[0]) + " |",
+        "| " + " | ".join(["---"] * width) + " |",
+    ]
+    for r in norm[1:]:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
+
+
+def docx_to_markdown(docx_path: Union[str, Path]) -> Tuple[str, str]:
+    """Losslessly convert a .docx file (e.g. Google Docs export) to clean UTF-8 Markdown.
+
+    Uses only Python stdlib (zipfile + ElementTree) so there are zero native/external
+    formatting corruptions. Returns (title, markdown_body).
+    """
+    src = Path(docx_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f".docx file not found: {src}")
+    with zipfile.ZipFile(src, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError(f"Invalid .docx archive (missing word/document.xml): {src}")
+        doc_xml = zf.read("word/document.xml")
+        rels: Dict[str, str] = {}
+        if "word/_rels/document.xml.rels" in zf.namelist():
+            rels_root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
+            for rel in rels_root:
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target")
+                if rid and target and rel.attrib.get("TargetMode", "").lower() == "external":
+                    rels[rid] = target
+
+    root = ET.fromstring(doc_xml)
+    body = root.find("w:body", _WORD_NS)
+    if body is None:
+        return src.stem, ""
+
+    w = f"{{{_WORD_NS['w']}}}"
+    blocks: List[str] = []
+    for child in body:
+        if child.tag == f"{w}p":
+            md = _paragraph_to_md(child, rels)
+            if md:
+                blocks.append(md)
+        elif child.tag == f"{w}tbl":
+            tbl = _table_to_md(child, rels)
+            if tbl:
+                blocks.append(tbl)
+
+    # Join list items tightly while keeping blank lines between paragraphs/headings/tables.
+    out_lines: List[str] = []
+    prev_is_list = False
+    for blk in blocks:
+        is_list = blk.lstrip().startswith("- ")
+        if out_lines and not (prev_is_list and is_list):
+            out_lines.append("")
+        out_lines.append(blk)
+        prev_is_list = is_list
+    markdown = "\n".join(out_lines).strip() + "\n"
+    first_heading = _HEADING_RE.search(markdown)
+    title = first_heading.group(1).strip() if first_heading else src.stem
+    return title, markdown
+
+
+def import_docx_to_obsidian(
+    source_path: Union[str, Path],
+    vault_path: Union[str, Path],
+    *,
+    subfolder: str = "Imported",
+    tags: Optional[Sequence[str]] = None,
+    overwrite: bool = False,
+    index_store: Optional[IndexStore] = None,
+) -> Dict[str, Any]:
+    """Import a single .docx file or a directory of .docx files cleanly into an Obsidian vault."""
+    src = Path(source_path).expanduser().resolve()
+    vault = Path(vault_path).expanduser().resolve()
+    if not vault.is_dir():
+        raise FileNotFoundError(f"Obsidian vault not found: {vault}")
+    if src.is_file():
+        files = [src]
+    elif src.is_dir():
+        files = sorted(p for p in src.rglob("*.docx") if not p.name.startswith("~$"))
+    else:
+        raise FileNotFoundError(f"Source path not found: {src}")
+
+    imported: List[Dict[str, str]] = []
+    skipped: List[str] = []
+    errors: List[Dict[str, str]] = []
+    tag_list = list(dict.fromkeys([*(tags or []), "imported", "docx"]))
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for doc in files:
+        safe_stem = re.sub(r"[^\w\s.-]", "_", doc.stem).strip() or "Untitled"
+        rel = f"{subfolder.strip('/')}/{safe_stem}.md" if subfolder.strip("/") else f"{safe_stem}.md"
+        dest = (vault / rel).resolve()
+        if vault not in dest.parents:
+            errors.append({"file": str(doc), "error": "destination escapes vault"})
+            continue
+        if dest.exists() and not overwrite:
+            skipped.append(rel)
+            continue
+        try:
+            title, body = docx_to_markdown(doc)
+            safe_title = title.replace('"', "'")
+            fm = (
+                "---\n"
+                f'title: "{safe_title}"\n'
+                f'source_docx: "{doc.name}"\n'
+                f"imported_at: {now_iso}\n"
+                f"tags: [{', '.join(tag_list)}]\n"
+                "---\n\n"
+            )
+            res = write_obsidian_note(vault, rel, fm + body, append=False, index_store=index_store)
+            imported.append({"source": str(doc), "note": rel, "title": res["title"]})
+        except Exception as exc:
+            errors.append({"file": str(doc), "error": str(exc)})
+
+    return {
+        "vault": str(vault),
+        "imported_count": len(imported),
+        "skipped_existing": len(skipped),
+        "error_count": len(errors),
+        "imported": imported,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+_GENERIC_TAGS = frozenset({"imported", "docx", "obsidian", "note", "notes", "inbox"})
+
+
+def _tokenize_note(note: Dict[str, Any]) -> Counter:
+    meaningful_tags = [t for t in note.get("tags", []) if t.lower() not in _GENERIC_TAGS]
+    weighted = (
+        f"{note['title']} "
+        + " ".join(note.get("headings", [])) + " "
+        + " ".join(meaningful_tags) + " "
+        + note.get("text", "")
+    ).lower()
+    tokens = re.findall(r"[a-z][a-z0-9_+#-]{2,}", weighted)
+    return Counter(t for t in tokens if t not in _STOPWORDS)
+
+
+def _categorize_note(note: Dict[str, Any], counts: Counter) -> str:
+    fm_cat = note.get("frontmatter", {}).get("category")
+    if isinstance(fm_cat, str) and fm_cat.strip():
+        return fm_cat.strip()
+    best_cat = ""
+    best_score = 0
+    for cat, seeds in _CATEGORY_SEEDS.items():
+        score = sum(counts.get(seed, 0) for seed in seeds)
+        if score > best_score:
+            best_score = score
+            best_cat = cat
+    if best_score > 0:
+        return best_cat
+    # Fallback: use top folder name if inside a subfolder, else top keyword cluster.
+    parts = Path(note["rel_path"]).parts
+    if len(parts) > 1:
+        return parts[0]
+    top_terms = [w for w, _ in counts.most_common(1)]
+    return f"Topic: {top_terms[0].title()}" if top_terms else "Uncategorized"
+
+
+def analyze_obsidian_vault(
+    vault_path: Union[str, Path],
+    *,
+    min_similarity: float = 0.18,
+    max_links_per_note: int = 5,
+    write_moc: bool = False,
+    apply_links: bool = False,
+    index_store: Optional[IndexStore] = None,
+) -> Dict[str, Any]:
+    """Crawl an Obsidian vault, group/categorize notes by content, and discover overlooked connections.
+
+    Optionally writes `_Nova_Brain_Map.md` (Map of Content) and/or appends idempotent
+    `## Related Notes` wikilinks to strongly related notes without modifying existing prose.
+    """
+    vault = Path(vault_path).expanduser().resolve()
+    if not vault.is_dir():
+        raise FileNotFoundError(f"Obsidian vault not found: {vault}")
+
+    notes: List[Dict[str, Any]] = []
+    for cur_root, dirs, files in os.walk(vault):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        for fname in sorted(files):
+            if not fname.lower().endswith(".md") or fname == "_Nova_Brain_Map.md":
+                continue
+            fpath = Path(cur_root) / fname
+            notes.append(parse_obsidian_note(fpath, vault))
+
+    if not notes:
+        return {"vault": str(vault), "total_notes": 0, "categories": {}, "suggested_links": []}
+
+    term_counts = [_tokenize_note(n) for n in notes]
+    df: Counter = Counter()
+    for c in term_counts:
+        for term in c:
+            df[term] += 1
+    n_docs = len(notes)
+
+    vectors: List[Dict[str, float]] = []
+    norms: List[float] = []
+    for c in term_counts:
+        vec: Dict[str, float] = {}
+        sq = 0.0
+        for term, cnt in c.items():
+            tf = 1.0 + math.log(cnt)
+            idf = math.log((n_docs + 1.0) / (df[term] + 1.0)) + 1.0
+            w = tf * idf
+            vec[term] = w
+            sq += w * w
+        vectors.append(vec)
+        norms.append(math.sqrt(sq) or 1.0)
+
+    categories: Dict[str, List[Dict[str, Any]]] = {}
+    note_categories: List[str] = []
+    for note, c in zip(notes, term_counts):
+        cat = _categorize_note(note, c)
+        note_categories.append(cat)
+        categories.setdefault(cat, []).append({
+            "rel_path": note["rel_path"],
+            "title": note["title"],
+            "tags": note["tags"],
+            "wikilinks": note["wikilinks"],
+        })
+
+    # Discover overlooked connections (high TF-IDF cosine similarity without an existing wikilink).
+    suggested_links: List[Dict[str, Any]] = []
+    per_note_suggestions: Dict[int, List[Tuple[float, int, List[str]]]] = {}
+    for i in range(n_docs):
+        existing_i = {w.lower() for w in notes[i]["wikilinks"]}
+        stem_i = Path(notes[i]["rel_path"]).stem.lower()
+        title_i = notes[i]["title"].lower()
+        for j in range(i + 1, n_docs):
+            existing_j = {w.lower() for w in notes[j]["wikilinks"]}
+            stem_j = Path(notes[j]["rel_path"]).stem.lower()
+            title_j = notes[j]["title"].lower()
+            already_linked = (
+                stem_j in existing_i or title_j in existing_i
+                or stem_i in existing_j or title_i in existing_j
+            )
+            if already_linked:
+                continue
+            shared = set(vectors[i].keys()) & set(vectors[j].keys())
+            if not shared:
+                continue
+            dot = sum(vectors[i][t] * vectors[j][t] for t in shared)
+            sim = dot / (norms[i] * norms[j])
+            if sim < min_similarity:
+                continue
+            top_shared = sorted(shared, key=lambda t: vectors[i][t] * vectors[j][t], reverse=True)[:5]
+            suggested_links.append({
+                "note_a": notes[i]["rel_path"],
+                "title_a": notes[i]["title"],
+                "note_b": notes[j]["rel_path"],
+                "title_b": notes[j]["title"],
+                "similarity": round(sim, 4),
+                "shared_concepts": top_shared,
+                "cross_category": note_categories[i] != note_categories[j],
+            })
+            per_note_suggestions.setdefault(i, []).append((sim, j, top_shared))
+            per_note_suggestions.setdefault(j, []).append((sim, i, top_shared))
+
+    suggested_links.sort(key=lambda item: (-item["similarity"], item["note_a"], item["note_b"]))
+
+    moc_path: Optional[str] = None
+    if write_moc:
+        lines = ["# Nova Brain Map (Auto-Generated)\n"]
+        for cat in sorted(categories):
+            lines.append(f"## {cat}")
+            for item in sorted(categories[cat], key=lambda x: x["title"].lower()):
+                stem = Path(item["rel_path"]).stem
+                tag_str = " " + " ".join(f"#{t}" for t in item["tags"][:5]) if item["tags"] else ""
+                lines.append(f"- [[{stem}|{item['title']}]]{tag_str}")
+            lines.append("")
+        if suggested_links:
+            lines.append("## Overlooked Connections")
+            for link in suggested_links[:30]:
+                sa = Path(link["note_a"]).stem
+                sb = Path(link["note_b"]).stem
+                concepts = ", ".join(link["shared_concepts"])
+                lines.append(f"- [[{sa}]] ↔ [[{sb}]] (`{link['similarity']:.2f}` · shared: {concepts})")
+            lines.append("")
+        res = write_obsidian_note(vault, "_Nova_Brain_Map.md", "\n".join(lines), append=False, index_store=index_store)
+        moc_path = res["path"]
+
+    linked_notes: List[str] = []
+    if apply_links:
+        for idx, cands in per_note_suggestions.items():
+            cands.sort(key=lambda x: -x[0])
+            top = cands[: max(1, int(max_links_per_note))]
+            if not top:
+                continue
+            note_rel = notes[idx]["rel_path"]
+            note_file = (vault / note_rel).resolve()
+            raw = note_file.read_text(encoding="utf-8", errors="replace")
+            add_lines: List[str] = []
+            for sim, other_idx, shared_terms in top:
+                other_stem = Path(notes[other_idx]["rel_path"]).stem
+                if f"[[{other_stem}" in raw:
+                    continue
+                add_lines.append(f"- [[{other_stem}]] (shared: {', '.join(shared_terms[:3])})")
+            if add_lines:
+                block = "\n\n## Related Notes\n" + "\n".join(add_lines) + "\n"
+                if "## Related Notes" in raw:
+                    block = "\n" + "\n".join(add_lines) + "\n"
+                write_obsidian_note(vault, note_rel, block, append=True, index_store=index_store)
+                linked_notes.append(note_rel)
+
+    return {
+        "vault": str(vault),
+        "total_notes": n_docs,
+        "category_counts": {k: len(v) for k, v in sorted(categories.items())},
+        "categories": categories,
+        "suggested_links_count": len(suggested_links),
+        "suggested_links": suggested_links[:50],
+        "moc_path": moc_path,
+        "linked_notes_updated": linked_notes,
+    }

@@ -17,7 +17,10 @@ from core.model_discovery import (
 from core.onboard import apply_onboard_defaults, run_onboard
 from core.permissions import PermissionStore
 from skills.obsidian_brain import (
+    analyze_obsidian_vault,
     discover_obsidian_vaults,
+    docx_to_markdown,
+    import_docx_to_obsidian,
     parse_obsidian_note,
     read_obsidian_note,
     search_obsidian_notes,
@@ -116,6 +119,81 @@ class OnboardPermissionsAndObsidianTests(unittest.TestCase):
             written = write_obsidian_note(vault, "Inbox/NewIdea", "# New Idea\nTest note", index_store=idx)
             self.assertTrue(Path(written["path"]).is_file())
             self.assertEqual(len(search_obsidian_notes("NewIdea", index_store=idx) or search_obsidian_notes("Test note", index_store=idx)), 1)
+
+    def test_docx_import_and_vault_grouping_and_overlooked_links(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "Vault"
+            (vault / ".obsidian").mkdir(parents=True)
+            docx_file = tmp_path / "ChordTheory.docx"
+            doc_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                "<w:body>"
+                '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Modal Harmony Guide</w:t></w:r></w:p>'
+                '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Dorian</w:t></w:r>'
+                '<w:r><w:t> mode uses a raised sixth interval in minor chord progressions.\u00a0</w:t></w:r></w:p>'
+                '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr>'
+                '<w:r><w:t>Try Dm7 to G7 vamp for chorus melody</w:t></w:r></w:p>'
+                '<w:p><w:hyperlink r:id="rId1"><w:r><w:t>Reference</w:t></w:r></w:hyperlink></w:p>'
+                "</w:body></w:document>"
+            )
+            rels_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                'Target="https://example.com/harmony" TargetMode="External"/>'
+                "</Relationships>"
+            )
+            with zipfile.ZipFile(docx_file, "w") as zf:
+                zf.writestr("word/document.xml", doc_xml)
+                zf.writestr("word/_rels/document.xml.rels", rels_xml)
+
+            title, md = docx_to_markdown(docx_file)
+            self.assertEqual(title, "Modal Harmony Guide")
+            self.assertIn("# Modal Harmony Guide", md)
+            self.assertIn("**Dorian** mode uses a raised sixth interval", md)
+            self.assertIn("- Try Dm7 to G7 vamp for chorus melody", md)
+            self.assertIn("[Reference](https://example.com/harmony)", md)
+            self.assertNotIn("\u00a0", md)
+
+            idx = IndexStore(db_path=tmp_path / "idx.db")
+            imp = import_docx_to_obsidian(docx_file, vault, subfolder="Music", tags=["theory"], index_store=idx)
+            self.assertEqual(imp["imported_count"], 1)
+            self.assertEqual(imp["error_count"], 0)
+
+            # Add two more notes: one related to Dorian/harmony/melody (unlinked!) and one coding note.
+            write_obsidian_note(
+                vault,
+                "Songs/MidnightVamp.md",
+                "# Midnight Vamp\nChorus melody built on Dorian mode raised sixth interval with Dm7 to G7 chord progression.\n",
+                index_store=idx,
+            )
+            write_obsidian_note(
+                vault,
+                "Code/SwiftKernel.md",
+                "# Swift Metal Kernel\nPython and Swift compiler pipeline for Apple Silicon Metal shaders.\n",
+                index_store=idx,
+            )
+
+            report = analyze_obsidian_vault(vault, min_similarity=0.15, write_moc=True, apply_links=True, index_store=idx)
+            self.assertEqual(report["total_notes"], 3)
+            self.assertIn("Music & Audio", report["categories"])
+            self.assertIn("Coding & Engineering", report["categories"])
+            self.assertGreaterEqual(report["suggested_links_count"], 1)
+            top = report["suggested_links"][0]
+            self.assertEqual({top["title_a"], top["title_b"]}, {"Modal Harmony Guide", "Midnight Vamp"})
+            self.assertTrue(Path(report["moc_path"]).is_file())
+            self.assertIn("## Overlooked Connections", Path(report["moc_path"]).read_text(encoding="utf-8"))
+            self.assertIn("[[MidnightVamp]]", (vault / "Music" / "ChordTheory.md").read_text(encoding="utf-8"))
+
+            # Idempotency: running apply_links again must not duplicate links.
+            report2 = analyze_obsidian_vault(vault, min_similarity=0.15, apply_links=True, index_store=idx)
+            self.assertEqual(report2["suggested_links_count"], 0)
+            self.assertEqual(report2["linked_notes_updated"], [])
 
     def test_run_onboard_persists_and_applies_defaults(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
