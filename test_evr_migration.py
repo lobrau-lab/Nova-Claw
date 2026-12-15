@@ -49,8 +49,10 @@ class EvrMigrationTests(unittest.TestCase):
         self.assertEqual(get_harness_profile("evr/some-new-model").max_tokens, 512)
 
     def test_select_and_tune_rejects_archived_catalog_runtime(self):
-        with self.assertRaises(ValueError) as ctx:
-            select_and_tune_model("qwen", persist=False)
+        self.assertTrue(config.MODEL_CATALOG["evr-auto"].get("router_only"))
+        with patch.dict(config.MODEL_CATALOG, {"legacy-embedded": {"repo_id": "legacy/x", "backend": "embedded"}}):
+            with self.assertRaises(ValueError) as ctx:
+                select_and_tune_model("legacy-embedded", persist=False)
         self.assertIn("archived", str(ctx.exception))
         self.assertEqual(resolve_model_choice("acme/some-chat-model")["backend"], "omlx")
 

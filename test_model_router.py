@@ -7,16 +7,16 @@ from core.residency import ModelResidencyManager
 
 class ModelRouterTests(unittest.TestCase):
     def test_routes_deep_reasoning(self):
-        self.assertEqual(route_model("debug the root cause of this architecture failure")["model"], "deepseek")
+        self.assertEqual(route_model("debug the root cause of this architecture failure")["model"], "gemma4-26b")
 
     def test_routes_structured_tools(self):
         self.assertEqual(route_model("produce a JSON schema and tool call")["model"], "gpt-oss")
 
-    def test_routes_general_work_to_qwen35(self):
-        self.assertEqual(route_model("refactor this Python module")["model"], "qwen3.5")
+    def test_routes_general_work_to_gemma4(self):
+        self.assertEqual(route_model("refactor this Python module")["model"], "gemma4")
 
-    def test_routes_low_memory_to_qwen25(self):
-        self.assertEqual(route_model("continue under low memory", {"avail_ram_mb": 1000})["model"], "qwen2.5")
+    def test_routes_low_memory_to_evr_local(self):
+        self.assertEqual(route_model("continue under low memory", {"avail_ram_mb": 1000})["model"], "evr-local")
 
     def test_prima_route_coding_vs_conversation(self):
         code_res = prima_route("fix the bug in core/model_router.py")
@@ -35,11 +35,11 @@ class ModelRouterTests(unittest.TestCase):
         decision = prima_route("debug this python traceback")
         res = hot_swap_select(
             decision,
-            available_models=["qwen3.5", "deepseek", "qwen2.5"],
-            health={"deepseek": False, "qwen3.5": True, "qwen2.5": True},
+            available_models=["gemma4-26b", "gpt-oss", "gemma4", "evr-local"],
+            health={"gemma4-26b": False, "gpt-oss": True, "gemma4": True, "evr-local": True},
             metrics={"avail_ram_mb": 28000},
         )
-        self.assertEqual(res["model"], "qwen3.5")
+        self.assertEqual(res["model"], "gpt-oss")
         self.assertTrue(res["fallback_used"])
 
         conv_decision = prima_route("Tell me a short story about a lighthouse.")
@@ -47,15 +47,14 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(conv_res["model"], "gemma4")
 
     def test_variant_catalog_settings_reach_runtime_profiles(self):
-        self.assertEqual(get_harness_profile("qwen2.5").kv_cache_slots, 8)
-        self.assertEqual(get_harness_profile("qwen3.5").kv_cache_slots, 10)
+        self.assertEqual(get_harness_profile("gemma4").kv_cache_slots, 6)
+        self.assertEqual(get_harness_profile("gemma4-26b").kv_cache_slots, 8)
+        self.assertEqual(get_harness_profile("evr-local").kv_cache_slots, 8)
 
     def test_switching_loaded_model_clears_residency(self):
         manager = ModelResidencyManager(model_name="old")
-        ModelResidencyManager._model = object()
-        ModelResidencyManager._processor = object()
-        ModelResidencyManager._model_name = "old"
-        manager.switch_model("new", "embedded")
+        self.assertTrue(manager.is_model_loaded())
+        manager.switch_model("new", "omlx")
         self.assertIsNone(ModelResidencyManager._model)
         self.assertEqual(manager.model_name, "new")
         ModelResidencyManager.reset_residency()

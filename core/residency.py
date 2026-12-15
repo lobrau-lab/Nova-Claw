@@ -70,6 +70,8 @@ class ModelResidencyManager:
         )
 
     def is_model_loaded(self) -> bool:
+        if self.backend == "omlx":
+            return bool(ModelResidencyManager._model_name and ModelResidencyManager._model_name == self.model_name)
         return ModelResidencyManager._model is not None
 
     @classmethod

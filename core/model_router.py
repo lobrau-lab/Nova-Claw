@@ -33,13 +33,13 @@ def route_model(text: str, metrics: Dict[str, Any] | None = None) -> Dict[str, s
     task_type = classify_task(text)
     available = float((metrics or {}).get("avail_ram_mb", config.MAX_SAFE_RAM_MB))
     if task_type == "low_memory" or available < config.RESERVE_RAM_MB + 12000:
-        model = "qwen2.5"
+        model = "evr-local"
     elif task_type == "deep_reasoning":
-        model = "deepseek"
+        model = "gemma4-26b"
     elif task_type == "structured_tools":
         model = "gpt-oss"
     else:
-        model = "qwen3.5"
+        model = "gemma4"
     return {"task_type": task_type, "model": model}
 
 
@@ -91,13 +91,13 @@ def hot_swap_select(
 
     if target == "CODING":
         if task_type == "deep_reasoning":
-            candidates = ["deepseek", "qwen3.5", "gpt-oss", "qwen2.5"]
+            candidates = ["gemma4-26b", "gpt-oss", "gemma4", "evr-local"]
         elif task_type == "structured_tools":
-            candidates = ["gpt-oss", "qwen3.5", "deepseek", "qwen2.5"]
+            candidates = ["gpt-oss", "gemma4-26b", "gemma4", "evr-local"]
         else:
-            candidates = ["qwen3.5", "deepseek", "gpt-oss", "qwen2.5"]
+            candidates = ["gemma4-26b", "gemma4", "gpt-oss", "evr-local"]
     else:
-        candidates = ["gemma4", "gemma3", "qwen3.5", "qwen2.5"]
+        candidates = ["gemma4", "evr-local", "gpt-oss", "gemma4-26b"]
 
     if latency_budget is not None and latency_budget < 1.0 and "gemma4" in candidates:
         candidates = ["gemma4"] + [c for c in candidates if c != "gemma4"]

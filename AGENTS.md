@@ -4,12 +4,11 @@ Nova-Claw is a local, auto-tuned Apple Silicon (M5, 32GB Unified Memory) autonom
 
 ## Runtime & Auto-Tuning Profile
 
-- **Primary Backend:** Embedded MLX-VLM / MLX-LM in Nova's Python process, with seamless support for local oMLX (`:8000`), Ollama (`:11434`), and llama.cpp (`:8080`).
-- **Auto-Tuned Model Families:** Nova automatically detects the active model family (`Qwen`, `Gemma`, `DeepSeek`, `gpt-oss` / `get-oss`, `Llama`) and modifies runtime environment parameters (temperature, `top_p`, KV cache slots, context window ceiling, thinking budget, and tool-call parser format) to provide the optimal environment per model.
-- **Model Selection & Download CLI:**
-  - `claw model list` — Display curated and locally installed models across `gemma`, `qwen`, `deepseek`, and `gpt-oss` (`get-oss`).
+- **Primary Backend:** EVR-native HTTP gateway (`evr-universe` `evrd` at `http://127.0.0.1:8080`, configured via `NOVA_MODEL_BACKEND=omlx`). Embedded MLX/Ollama runtimes were archived at `archive/embedded-backends`.
+- **Allowlisted Models:** Sovereign EVRv3 (`evr-local`, Metal Gated DeltaNet), official Kaggle Google Gemma 4 (`google/gemma-4-e4b-it`, `google/gemma-4-26b-a4b-it`), and `gpt-oss:20b`. `evr-auto` is router-only (`router_only: True`) and never serves generation directly.
+- **Model Selection & Discovery CLI:**
+  - `claw model list` — Display allowlisted and live-advertised models from `evrd` (`/v1/models`).
   - `claw model select <family_or_repo>` — Switch active model and auto-tune the runtime environment.
-  - `claw model download <family_or_repo>` — Download model weights into `~/Desktop/DeepClaw_Models` (or Hugging Face cache) and auto-tune.
 - **32GB Unified Memory (+5% Strict Governor):**
   - Safe RAM ceiling is tightened by 5% to `26,752 MB` with a `3,225.6 MB` minimum reserve and `1,945.6 MB` swap trigger.
   - Context rollover triggers at `85.5%` (`0.855`) of the active model's safe context window.
