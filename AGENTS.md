@@ -5,7 +5,8 @@ Nova-Claw is a local, auto-tuned Apple Silicon (M5, 32GB Unified Memory) autonom
 ## Runtime & Auto-Tuning Profile
 
 - **Primary Backend:** EVR-native HTTP gateway (`evr-universe` `evrd` at `http://127.0.0.1:8080`, configured via `NOVA_MODEL_BACKEND=omlx`). Embedded MLX/Ollama runtimes were archived at `archive/embedded-backends`.
-- **Allowlisted Models:** Sovereign EVRv3 (`evr-local`, Metal Gated DeltaNet), official Kaggle Google Gemma 4 (`google/gemma-4-e4b-it`, `google/gemma-4-26b-a4b-it`), and `gpt-oss:20b`. `evr-auto` is router-only (`router_only: True`) and never serves generation directly.
+- **Allowlisted Models:** `evr-qwen` (4-bit MLX Qwen2.5-Coder-7B-Instruct with hardened config/template — interim workhorse and active benchmark to beat), Sovereign EVRv3 (`evr-local`, Metal Gated DeltaNet, actively developed from-nothing to surpass `evr-qwen`), official Kaggle Google Gemma 4 (`google/gemma-4-e4b-it`, `google/gemma-4-26b-a4b-it`), and `gpt-oss:20b`. `evr-auto` is router-only (`router_only: True`) and never serves generation directly.
+- **Model Directory Layout:** Consolidated under `/Users/tk/projects/models/` (`evr-qwen/`, `evr-v3/<model>/`, `evr-v2/`, `corpora/`, `evals/`, `quarantine/`, plus stock reference checkpoints). See `/Users/tk/projects/evr-universe/AGENTS.md` for the full inventory and Antigravity handoff.
 - **Model Selection & Discovery CLI:**
   - `claw model list` — Display allowlisted and live-advertised models from `evrd` (`/v1/models`).
   - `claw model select <family_or_repo>` — Switch active model and auto-tune the runtime environment.

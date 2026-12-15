@@ -13,10 +13,10 @@ EVR_BIN="${EVR_BIN:-$EVR_ROOT/server/server}"
 PROVIDERS="${EVR_PROVIDERS_FILE:-$EVR_ROOT/providers.json}"
 if [ -n "${EVR_MODEL_PATH:-}" ]; then
   EVR_MODEL="$EVR_MODEL_PATH"
-elif [ -f "$PROJECTS_ROOT/models/evr-v3-200m-code.evrbin" ]; then
-  EVR_MODEL="$PROJECTS_ROOT/models/evr-v3-200m-code.evrbin"
+elif [ -f "$PROJECTS_ROOT/models/evr-v3/evr-v3-200m-code/evr-v3-200m-code.evrbin" ]; then
+  EVR_MODEL="$PROJECTS_ROOT/models/evr-v3/evr-v3-200m-code/evr-v3-200m-code.evrbin"
 else
-  EVR_MODEL="$PROJECTS_ROOT/models/evr-model-b-code.evrbin"
+  EVR_MODEL="$PROJECTS_ROOT/models/evr-v2/evr-model-b-code.evrbin"
 fi
 DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-local}"
 BUDGET_MB="${EVR_RESIDENCY_BUDGET_MB:-24576}"

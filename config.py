@@ -129,6 +129,23 @@ def _evr_max_tokens(default: int, *, floor: int = 1, ceiling: Optional[int] = No
 
 
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
+    "evr-qwen": {
+        "family": "evr",
+        "variant": "qwen2.5-coder-7b-4bit",
+        "repo_id": "evr-qwen",
+        "omlx_id": "evr-qwen",
+        "aliases": ["evr-qwen", "evr:qwen", "qwen-evr"],
+        "backend": "omlx",
+        "temperature": 0.25,
+        "top_p": 0.8,
+        "max_tokens": _evr_max_tokens(2048),
+        "max_context_tokens": 32768,
+        "kv_slots": 8,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning", "system"],
+        "required_memory_mb": 4776,
+        "description": "EVR-Qwen (4-bit MLX Qwen2.5-Coder-7B-Instruct benchmark & interim workhorse) via evrd.",
+    },
     "evr-local": {
         "family": "evr",
         "variant": "v3-deltanet",
@@ -293,7 +310,7 @@ def normalize_backend(value: Optional[str] = None) -> str:
 def is_evr_model_id(model_name: Optional[str]) -> bool:
     """True when a persisted model id belongs to the EVR Universe namespace."""
     low = str(model_name or "").strip().lower()
-    return low == "evr-local" or low.startswith("evr/") or low.startswith("evr:")
+    return low in {"evr-local", "evr-qwen"} or low.startswith("evr/") or low.startswith("evr:")
 
 
 def load_persisted_model_state() -> Dict[str, Any]:
