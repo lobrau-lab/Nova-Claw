@@ -72,6 +72,7 @@ class SkillRegistry:
         "delegate", "subtask", "status", "health", "clean", "caches", "file", "folder",
         "dir", "directory", "repo", "codebase", "git", "terminal", "shell", "command",
         "generate", "story", "poem", "game", "sync", "import", "docx", "research",
+        "cascade", "lexicon", "gloss", "trajectory",
     )
 
     def select_definitions(

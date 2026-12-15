@@ -21,6 +21,7 @@ from core.runner import ExecutionGovernor
 from core.workspace import validate_workspace_path, is_path_in_approved_workspace
 from core.harness import build_system_prompt, auto_tune_environment
 from core.static_router import StaticDecisionRouter, save_note_to_desktop
+from core.cognitive_cascade import CognitiveCascade
 from core.tool_contracts import ToolContext
 from core.tool_loader import build_capability_registry
 from core.a2a_protocol import (
@@ -97,6 +98,7 @@ class NovaVoiceAssistant:
         self.memory_manager = MemoryManager(self.memory)
         self.controller = ComputerController()
         self.static_router = StaticDecisionRouter()
+        self.cascade = CognitiveCascade()
         self.capabilities = build_capability_registry()
         self.registry = SkillRegistry()
         self.author = SkillAuthor(registry=self.registry, store=self.memory)
@@ -618,6 +620,21 @@ class NovaVoiceAssistant:
                 "additionalProperties": False,
             },
             self._handle_manage_todos,
+        ))
+        self.registry.register(Skill(
+            "cognitive_cascade",
+            "Inspect self-growing trajectory/interaction stats, evaluate cascade routing, recall settled Q&A, or run on-demand lexical gloss translation.",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["stats", "route", "translate", "recall"]},
+                    "text": {"type": "string", "description": "Input text for route, translate, or recall"},
+                    "mode": {"type": "string", "enum": ["cognitive_gloss", "literal_inline"]},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            self._handle_cognitive_cascade,
         ))
         self._register_capability_skills()
         index_store = IndexStore()
@@ -1186,6 +1203,23 @@ class NovaVoiceAssistant:
             return f"No memories matching '{query}'."
         return "\n".join(f"[{m['category']}] {m['content']}" for m in mems)
 
+    def _handle_cognitive_cascade(self, action: str, text: str = "", mode: str = "cognitive_gloss") -> str:
+        cascade = getattr(self, "cascade", None)
+        if cascade is None:
+            cascade = CognitiveCascade()
+            self.cascade = cascade
+        act = (action or "").strip().lower()
+        if act == "stats":
+            return json.dumps(cascade.stats(), indent=2)
+        if act == "route":
+            return json.dumps(cascade.route(text, log_transition=False), indent=2)
+        if act == "translate":
+            return json.dumps(cascade.translate(text, mode=mode), indent=2)
+        if act == "recall":
+            hit = cascade.recall_exact(text)
+            return json.dumps(hit or {"matched": False}, indent=2)
+        return f"Error: unknown cognitive_cascade action '{action}'."
+
     def _handle_computer_control(self, action: str, target: str = "", value: int = 50) -> str:
         if not self._approve_mac_action(action, target or str(value)):
             return f"Error: macOS action '{action}' requires interactive approval."
@@ -1248,6 +1282,26 @@ class NovaVoiceAssistant:
                         self.tts.speak(final_content)
                     return final_content
 
+            # Check CognitiveCascade exact recall for settled, non-tool, non-temporal Q&A (0 LLM tokens)
+            cascade = getattr(self, "cascade", None)
+            if cascade is not None:
+                try:
+                    cascade_hit = cascade.recall_exact(user_text)
+                except Exception:
+                    cascade_hit = None
+                if cascade_hit is not None:
+                    final_content = cascade_hit["response"]
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {
+                        "tokens_saved": max(64, len(final_content.split()) * 2),
+                        "source": "cognitive_cascade",
+                        "hit_count": cascade_hit.get("hit_count", 1),
+                    }
+                    if voice_output:
+                        self.tts.speak(final_content)
+                    return final_content
+
         max_steps = config.MAX_AGENT_STEPS if max_steps is None else min(
             config.MAX_AGENT_STEPS,
             max(1, int(max_steps)),
@@ -1268,6 +1322,7 @@ class NovaVoiceAssistant:
         turn_started_at = time.time()
         tool_calls_count = 0
         tool_errors_count = 0
+        tools_used: List[str] = []
         self._ensure_cognitive_components()
         # Keep lightweight test/resume fixtures usable when constructed without __init__.
         if not hasattr(self, "perception"):
@@ -1476,6 +1531,7 @@ class NovaVoiceAssistant:
                     tool_res = self.registry.execute(fn_name, fn_args, observer=self.memory.record_harness_trace)
 
                 tool_calls_count += 1
+                tools_used.append(fn_name)
                 obs = self.perception.process_tool_output(fn_name, fn_args, str(tool_res))
                 if obs.is_error:
                     tool_errors_count += 1
@@ -1511,6 +1567,19 @@ class NovaVoiceAssistant:
         if task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)
+            cascade = getattr(self, "cascade", None)
+            if cascade is not None:
+                try:
+                    cascade.record_interaction(
+                        user_text,
+                        final_content,
+                        model_name=str(getattr(self.residency, "model_name", "")),
+                        intent=assessment.intent.value,
+                        tools_used=tools_used,
+                        success=True,
+                    )
+                except Exception:
+                    pass
 
         active_plan.finalize(success=task_completed)
         self.goal_manager.complete_goal(active_goal.goal_id, success=task_completed)
