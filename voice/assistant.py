@@ -1808,6 +1808,9 @@ class NovaVoiceAssistant:
                     cascade_hit = None
                 if cascade_hit is not None:
                     final_content = cascade_hit["response"]
+                    if repeat_esc is not None and not duel_turn:
+                        final_content = repeat_esc.mutate_fastpath_response(user_text, final_content)
+                        repeat_esc.record_answer(user_text, final_content)
                     if duel_turn and duel_mgr is not None:
                         final_content = duel_mgr.record_intercept(
                             user_text,
@@ -2168,8 +2171,7 @@ class NovaVoiceAssistant:
                 if duel_seen is None:
                     duel_seen = {}
                     self._duel_seen_long_prompts = duel_seen
-                if len(user_text) > 280:
-                    duel_seen[" ".join(user_text.lower().split())] = final_content
+                duel_seen[" ".join(user_text.lower().split())] = final_content
                 final_content = self.duel.record_breakthrough(
                     user_text,
                     final_content,

@@ -129,6 +129,40 @@ def _evr_max_tokens(default: int, *, floor: int = 1, ceiling: Optional[int] = No
 
 
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
+    "evr-qwen:3.5": {
+        "family": "evr",
+        "variant": "qwen3.5-9b-8bit",
+        "repo_id": "evr-qwen:3.5",
+        "omlx_id": "evr-qwen:3.5",
+        "aliases": ["evr-qwen:3.5", "evr-qwen-3.5", "evr-qwen35-9b", "qwen3.5-9b", "qwen35-9b"],
+        "backend": "omlx",
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 262144,
+        "kv_slots": 4,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning", "system"],
+        "required_memory_mb": 10035,
+        "description": "EVR-Qwen 3.5 (9B 8-bit MLX daily driver, 262K ctx, native tool calling) via evrd.",
+    },
+    "evr-qwen:3-coder": {
+        "family": "evr",
+        "variant": "qwen3-coder-30b-a3b-4bit",
+        "repo_id": "evr-qwen:3-coder",
+        "omlx_id": "evr-qwen:3-coder",
+        "aliases": ["evr-qwen:3-coder", "evr-qwen-3-coder", "evr-qwen3-coder-30b", "qwen3-coder-30b", "qwen3-coder"],
+        "backend": "omlx",
+        "temperature": 0.2,
+        "top_p": 0.8,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 262144,
+        "kv_slots": 4,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning", "system"],
+        "required_memory_mb": 17408,
+        "description": "EVR-Qwen 3-Coder (30B-A3B MoE 4-bit DWQ MLX heavy coder & teacher) via evrd.",
+    },
     "evr-qwen": {
         "family": "evr",
         "variant": "qwen2.5-coder-7b-4bit",
@@ -310,7 +344,12 @@ def normalize_backend(value: Optional[str] = None) -> str:
 def is_evr_model_id(model_name: Optional[str]) -> bool:
     """True when a persisted model id belongs to the EVR Universe namespace."""
     low = str(model_name or "").strip().lower()
-    return low in {"evr-local", "evr-qwen"} or low.startswith("evr/") or low.startswith("evr:")
+    return (
+        low in {"evr-local", "evr-qwen", "evr-qwen:3.5", "evr-qwen:3-coder"}
+        or low.startswith("evr/")
+        or low.startswith("evr:")
+        or low.startswith("evr-qwen:")
+    )
 
 
 def load_persisted_model_state() -> Dict[str, Any]:
