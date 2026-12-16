@@ -455,10 +455,25 @@ class ModelResidencyManager:
             try:
                 obj, end_idx = decoder.raw_decode(text, brace)
                 if isinstance(obj, dict):
-                    name = obj.get("tool") or obj.get("name")
-                    args = obj.get("arguments")
-                    if isinstance(name, str) and isinstance(args, dict):
-                        tool_calls.append({"function": {"name": name, "arguments": args}})
+                    if isinstance(obj.get("tool_calls"), list):
+                        for entry in obj["tool_calls"]:
+                            if not isinstance(entry, dict):
+                                continue
+                            fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+                            fname = fn.get("name") or fn.get("tool")
+                            fargs = fn.get("arguments", {})
+                            if isinstance(fargs, str):
+                                try:
+                                    fargs = json.loads(fargs)
+                                except Exception:
+                                    continue
+                            if isinstance(fname, str) and isinstance(fargs, dict):
+                                tool_calls.append({"function": {"name": fname, "arguments": fargs}})
+                    else:
+                        name = obj.get("tool") or obj.get("name")
+                        args = obj.get("arguments")
+                        if isinstance(name, str) and isinstance(args, dict):
+                            tool_calls.append({"function": {"name": name, "arguments": args}})
                 idx = end_idx
             except Exception:
                 idx = brace + 1
