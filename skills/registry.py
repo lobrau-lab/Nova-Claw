@@ -75,6 +75,8 @@ class SkillRegistry:
         "cascade", "lexicon", "gloss", "trajectory",
         "smack", "synonym", "thesaurus", "synonymize", "define", "webster",
         "ideas", "connections", "link", "crawl",
+        "weather", "wether", "forecast", "temperature", "news", "latest",
+        "currently", "today", "price", "stock", "score", "lookup", "urban",
     )
 
     def select_definitions(
@@ -120,6 +122,11 @@ class SkillRegistry:
             skill = self._skills.get(name)
             if skill is not None:
                 selected[name] = skill
+
+        # Always include search_online for live/temporal/weather/news queries even if the word "search" isn't used.
+        live_cues = ("weather", "wether", "forecast", "temperature", "news", "latest", "currently", "right now", "today", "price", "stock")
+        if any(c in low for c in live_cues) and "search_online" in self._skills:
+            selected["search_online"] = self._skills["search_online"]
 
         budget = max(len(selected), int(max_tools))
         for skill in self.match_skills(text, top_k=budget):
