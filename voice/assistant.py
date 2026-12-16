@@ -68,6 +68,11 @@ from core.intent_orchestrator import CodebaseAssessor, TodoManager, route_specia
 from core.macos_lookup import MacOSDictionaryLookup
 from core.urban_lookup import UrbanDictionaryLookup
 from core.uniqueness_engine import RepeatEscalator
+from core.improvement_telemetry import (
+    ImprovementTelemetry,
+    analyze_all_telemetry,
+    format_insights_markdown,
+)
 from core.telemetry import get_system_metrics
 from core.index_store import IndexStore
 from skills.ltx2_bridge import get_skill as get_ltx2_skill
@@ -143,8 +148,10 @@ class NovaVoiceAssistant:
         self.codebase_assessor = CodebaseAssessor()
         self.last_intent_assessment: Optional[Dict[str, Any]] = None
         self._active_advisory_risk_flags: List[str] = []
+        self._last_turn_tools: List[Dict[str, Any]] = []
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
         self.repeat_escalator = RepeatEscalator()
+        self.improvement_telemetry = ImprovementTelemetry()
         self._register_default_skills()
 
     def _ensure_cognitive_components(self) -> None:
@@ -170,6 +177,7 @@ class NovaVoiceAssistant:
 
     def reset_history(self) -> None:
         self.history = []
+        self._last_turn_tools = []
         if hasattr(self, "memory_manager") and hasattr(self.memory_manager, "save_short_term_pool"):
             self.memory_manager.save_short_term_pool([])
 
@@ -206,6 +214,22 @@ class NovaVoiceAssistant:
             except Exception:
                 pass
         return raw
+
+    _UNVERIFIED_EXEC_RE = re.compile(
+        r"(?:"
+        r"\b(?:the\s+)?operation\s+(?:was\s+successful|completed\s+(?:successfully|exactly\s+as\s+planned))\b"
+        r"|\bsuccessfully\s+(?:executed|completed|moved|deleted|committed|pushed|written|saved|created)\b"
+        r"|\b(?:audit\s+(?:commenced|is\s+complete|completed)|deep\s+scan\b.{0,40}\bis\s+finished)\b"
+        r"|\bhave\s+been\s+(?:gathered|moved|saved|written|deleted|committed|pushed)\b"
+        r"|\bdelivered\s+via\s+[`'\"]?[^`'\"]+\.(?:md|txt|json|py|csv|pdf)[`'\"]?"
+        r"|✅\s*(?:yes,\s*it\s+was\s+successful|the\s+operation\s+was\s+successful|done|completed)"
+        r")",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _looks_like_unverified_execution_claim(cls, text: str) -> bool:
+        return bool(cls._UNVERIFIED_EXEC_RE.search(text or ""))
 
     def _register_default_skills(self) -> None:
         # 1. Computer Control & App Takeover Tool
@@ -1585,6 +1609,36 @@ class NovaVoiceAssistant:
                     self.tts.speak(final_content)
                 return final_content
 
+            if low_cmd in ("/good", "/bad") or low_cmd.startswith(("/good ", "/bad ")):
+                imp = getattr(self, "improvement_telemetry", None)
+                if imp is None:
+                    imp = ImprovementTelemetry()
+                    self.improvement_telemetry = imp
+                is_good = low_cmd.startswith("/good")
+                note = stripped_cmd[5:].strip() if is_good else stripped_cmd[4:].strip()
+                saved = imp.record_feedback(1 if is_good else -1, note=note)
+                if saved is None:
+                    final_content = "No recent turn to rate yet. Run a prompt first, then use `/good` or `/bad [note]`."
+                else:
+                    tag = "👍 GOOD" if is_good else "👎 BAD"
+                    final_content = f"Logged feedback [{tag}] for `{saved['model']}` (`{saved['source']}`, {saved['latency_ms']}ms)."
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "improvement_telemetry"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
+            if low_cmd == "/insights" or low_cmd.startswith("/insights "):
+                report = analyze_all_telemetry()
+                final_content = format_insights_markdown(report)
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "improvement_telemetry"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
             if low_cmd == "/cascade" or low_cmd.startswith("/cascade "):
                 sem_casc = getattr(self, "semantic_cascade", None) or SemanticMemoizationCascade()
                 self.semantic_cascade = sem_casc
@@ -1912,6 +1966,13 @@ class NovaVoiceAssistant:
                 tools = self.registry.select_definitions(user_text, intent=assessment.intent.value)
             else:
                 tools = self.registry.list_definitions()
+            if not tools:
+                if getattr(self, "_last_turn_tools", None) and len((user_text or "").split()) <= 8:
+                    tools = list(self._last_turn_tools)
+                else:
+                    self._last_turn_tools = []
+            else:
+                self._last_turn_tools = list(tools)
 
             skill_hints = []
             if tools and not is_compact_evr and hasattr(self.registry, "match_skills"):
@@ -1975,6 +2036,7 @@ class NovaVoiceAssistant:
                 definition["function"]["description"] += f" Profile guidance: {profile.edit_guidance}"
         final_content = ""
         task_completed = False
+        unverified_execution_claim = False
 
         for step in range(max_steps):
             if cancel_event and cancel_event.is_set():
@@ -2059,6 +2121,12 @@ class NovaVoiceAssistant:
                     )
                     task_store.update_status(task_id, "PAUSED")
                 else:
+                    if tool_calls_count == 0 and self._looks_like_unverified_execution_claim(final_content):
+                        unverified_execution_claim = True
+                        final_content = (
+                            "[⚠️ Unverified: No tool or shell command actually ran on this turn.]\n"
+                            + final_content
+                        )
                     task_completed = True
                 break
 
@@ -2133,7 +2201,11 @@ class NovaVoiceAssistant:
         if task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)
-            _skip_cache_write = bool(locals().get("repeat_force_llm", False)) or bool(locals().get("lookup_force_llm", False))
+            _skip_cache_write = (
+                bool(locals().get("repeat_force_llm", False))
+                or bool(locals().get("lookup_force_llm", False))
+                or unverified_execution_claim
+            )
             sem_casc = getattr(self, "semantic_cascade", None)
             if sem_casc is not None and not _skip_cache_write:
                 try:
@@ -2163,6 +2235,21 @@ class NovaVoiceAssistant:
             _repeat_esc_done = getattr(self, "repeat_escalator", None)
             if _repeat_esc_done is not None:
                 _repeat_esc_done.record_answer(user_text, final_content)
+            _imp_tel = getattr(self, "improvement_telemetry", None)
+            if _imp_tel is not None:
+                _imp_tel.record_turn(
+                    model=str(getattr(self.residency, "model_name", "unknown")),
+                    user_text=user_text,
+                    response_text=final_content,
+                    source="llm",
+                    intent=assessment.intent.value,
+                    latency_ms=(time.time() - turn_started_at) * 1000.0,
+                    tokens_per_sec=float(self.last_stats.get("tokens_per_sec", 0.0) or 0.0),
+                    tools_used=tools_used,
+                    tool_calls_count=tool_calls_count,
+                    tool_errors_count=tool_errors_count,
+                    task_completed=task_completed,
+                )
             _duel_active = (
                 (locals().get("duel_turn", False) or bool(getattr(getattr(self, "duel", None), "active", False)))
                 and not bool(locals().get("lookup_force_llm", False))
