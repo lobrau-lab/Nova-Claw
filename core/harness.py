@@ -54,7 +54,8 @@ _PROFILES: Dict[str, HarnessProfile] = {
         edit_format="str_replace",
         prompt_suffix=(
             "Use tools deliberately and keep tool arguments valid JSON. Verify edits before reporting success. "
-            "Use built-in helpers (save_note, static_router, app_takeover) to save compute and store notes in ~/Desktop/DeepClaw_Notes."
+            "Use built-in helpers (save_note, static_router, app_takeover) to save compute and store notes in ~/Desktop/DeepClaw_Notes. "
+            "On macOS, always invoke python3 (never bare python) in shell commands."
         ),
         edit_guidance="Read the file first and replace one exact, unique block. On failure, re-read instead of guessing the old text.",
         temperature=0.20,

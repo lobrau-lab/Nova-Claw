@@ -233,7 +233,8 @@ class NovaVoiceAssistant:
             name="run_terminal_command",
             description=(
                 "Runs a bash command from an approved working directory. The command itself is not OS-sandboxed. "
-                f"Timeout defaults to {config.DEFAULT_COMMAND_TIMEOUT_SECONDS}s; use a larger value for long builds (max {config.MAX_COMMAND_TIMEOUT_SECONDS}s)."
+                f"Timeout defaults to {config.DEFAULT_COMMAND_TIMEOUT_SECONDS}s; use a larger value for long builds (max {config.MAX_COMMAND_TIMEOUT_SECONDS}s). "
+                "On macOS, invoke python3 (never bare python) to run Python scripts."
             ),
             parameters={
                 "type": "object",
