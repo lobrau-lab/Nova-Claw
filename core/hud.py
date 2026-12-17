@@ -45,6 +45,7 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/model", "List, switch, or auto-tune EVR models (/model list|auto|<name>)"),
     ("/skills", "Browse all Hermes, OpenCode, OMP, Obsidian & Dev skills (0 idle ctx)"),
     ("/status", "Show RAM, context window, active model, lease & job status"),
+    ("/monitor", "Live EVR-Universe Numerical Operations & Cost dashboard (/monitor [1h|24h|all])"),
     ("/jobs", "List recent governor jobs"),
     ("/continue", "Resume a paused task (/continue <task_id>)"),
     ("/discard-task", "Discard a paused task (/discard-task <task_id>)"),
@@ -308,12 +309,19 @@ def collect_telemetry(active_jobs_count: int = 0) -> dict:
             supervisor_status = sup.status()
     except Exception:
         pass
+    evr_numops = None
+    try:
+        from core.numops_client import EvrNumOpsClient
+        evr_numops = EvrNumOpsClient(timeout=0.35).fetch_snapshot()
+    except Exception:
+        pass
     return {
         "metrics": metrics,
         "health": health,
         "profile": get_harness_profile(config.DEFAULT_MODEL),
         "active_jobs": active_jobs_count,
         "supervisor": supervisor_status,
+        "evr_numops": evr_numops,
     }
 
 
@@ -347,6 +355,9 @@ def render_hud_snapshot(
         f"  • Notes Dir  : {str(config.DESKTOP_STORAGE_DIR)[:58]}",
         f"  • Governor   : {active_jobs_count} active job(s){lease_label} | Saved: {tokens_saved} tok | Disk Free: {health['disk_free_gb']} GB",
     ]
+    if live.get("evr_numops") is not None:
+        from core.numops_client import EvrNumOpsClient
+        telemetry_rows.append(EvrNumOpsClient.format_hud_line(live["evr_numops"]))
 
     slash_popup_rows: List[str] = []
     if input_buffer.startswith("/"):
@@ -359,7 +370,7 @@ def render_hud_snapshot(
     response = last_response or "Ready. Type `/` for all options & settings, or enter any task below."
     # Keep the frame inside the window: header/separators/prompt take 13 rows (+ popup rows when '/' is active).
     popup_overhead = (len(slash_popup_rows) + 1) if slash_popup_rows else 0
-    max_response = max(1, sz.lines - 13 - popup_overhead)
+    max_response = max(1, sz.lines - (8 + len(telemetry_rows)) - popup_overhead)
     response_lines = (response.splitlines() or [""])[-max_response:]
 
     lines = [
