@@ -29,9 +29,17 @@ from core.harness import get_harness_profile
 from tools.system import get_system_health
 
 _CYAN = "\033[1;36m"
+_MAGENTA = "\033[1;35m"
+_GREEN = "\033[1;32m"
 _BOLD = "\033[1;37m"
 _YELLOW = "\033[1;33m"
+_DIM = "\033[90m"
 _RESET = "\033[0m"
+
+_BRACKETED_PASTE_START = "\x1b[200~"
+_BRACKETED_PASTE_END = "\x1b[201~"
+_ENABLE_BRACKETED_PASTE = "\033[?2004h"
+_DISABLE_BRACKETED_PASTE = "\033[?2004l"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _ESCAPE_RE = re.compile(rb"\x1b(?:\[[0-9;]*[A-Za-z~]|O[A-Za-z])")
@@ -283,13 +291,17 @@ def _border(width: int, left: str, right: str) -> str:
 
 
 def _input_row(text: str, cursor: int, width: int) -> str:
-    """Prompt row with the caret shown as reverse video (or a block at end)."""
-    avail = max(1, width - len(_PROMPT) - 1)
+    """Prompt row with caret, rendering pasted newlines as ↵ and showing a multiline badge."""
+    nl_count = text.count("\n")
+    badge = f" [{nl_count + 1}L·Enter]" if nl_count > 0 else ""
+    flat = text.replace("\n", "↵")
+    prompt_prefix = f"{_PROMPT}{badge}" if badge else _PROMPT
+    avail = max(1, width - display_width(prompt_prefix) - 1)
     start = max(0, cursor - avail + 1) if cursor >= avail else 0
-    shown = text[start:start + avail]
+    shown = flat[start:start + avail]
     offset = cursor - start
     caret = f"\033[7m{shown[offset]}{_RESET}" + shown[offset + 1:] if offset < len(shown) else "█"
-    return _row(_PROMPT + shown[:offset] + caret, width)
+    return _row(prompt_prefix + shown[:offset] + caret, width)
 
 
 def collect_telemetry(active_jobs_count: int = 0) -> dict:
@@ -373,13 +385,15 @@ def render_hud_snapshot(
     max_response = max(1, sz.lines - (8 + len(telemetry_rows)) - popup_overhead)
     response_lines = (response.splitlines() or [""])[-max_response:]
 
+    evr_connected = bool((live.get("evr_numops") or {}).get("connected"))
+    status_pill = f"{_GREEN}● EVR LIVE{_RESET}" if evr_connected else f"{_YELLOW}○ EVR STANDBY{_RESET}"
     lines = [
         _border(width, "╔", "╗"),
-        _row(" 🐺 NOVA-CLAW · INTERACTIVE HUD & AGENTIC RUNNER (M5 UMA)", width, _BOLD),
+        _row(f" ✦ 🐺 NOVA-CLAW // MISSION CONTROL HUD ✦  {status_pill}", width, _MAGENTA),
         _border(width, "╠", "╣"),
         *(_row(line, width) for line in telemetry_rows),
         _border(width, "╠", "╣"),
-        _row(" [AGENT RUNNER STREAM] (Type `/` for options · /settings · /skills · /model · /exit)", width, _YELLOW),
+        _row(" ◈ [AGENT RUNNER STREAM]  `/` menu · /monitor · /model · /skills · /settings · /exit", width, _YELLOW),
         *(_row(f"   {line}", width) for line in response_lines),
     ]
     if slash_popup_rows:
@@ -438,6 +452,61 @@ def _iter_keys(data: bytes) -> Iterator[str]:
             break
         else:
             i += 1
+
+
+def apply_paste_aware_keys(
+    buffer: List[str],
+    cursor: int,
+    keys: List[str],
+    in_paste: bool = False,
+) -> Tuple[List[str], int, List[str], bool]:
+    """Process a batch of parsed keys with Bracketed Paste & raw burst-paste protection.
+
+    Prevents multiline pastes from prematurely submitting on embedded CR/LF newlines.
+    Returns (buffer, cursor, actions, in_paste).
+    """
+    actions: List[str] = []
+    # Heuristic burst-paste detector for terminals without bracketed paste:
+    # if a single read delivers >1 key AND contains printable text plus CR/LF, treat as paste.
+    has_bracket = any(k in (_BRACKETED_PASTE_START, _BRACKETED_PASTE_END) for k in keys)
+    printable_count = sum(1 for k in keys if len(k) == 1 and k >= " " and k != "\x7f")
+    is_raw_burst = (not has_bracket) and (not in_paste) and len(keys) > 1 and printable_count >= 2
+
+    i = 0
+    while i < len(keys):
+        key = keys[i]
+        if key == _BRACKETED_PASTE_START:
+            in_paste = True
+            i += 1
+            continue
+        if key == _BRACKETED_PASTE_END:
+            in_paste = False
+            i += 1
+            continue
+        if in_paste or is_raw_burst:
+            if key == "\r":
+                # Collapse CRLF into a single newline in buffer (do NOT submit!)
+                if i + 1 < len(keys) and keys[i + 1] == "\n":
+                    i += 1
+                buffer.insert(cursor, "\n")
+                cursor += 1
+            elif key == "\n":
+                buffer.insert(cursor, "\n")
+                cursor += 1
+            elif key == "\t":
+                buffer.insert(cursor, " ")
+                cursor += 1
+            elif len(key) == 1 and key >= " " and key != "\x7f":
+                buffer.insert(cursor, key)
+                cursor += 1
+            i += 1
+            continue
+
+        buffer, cursor, action = apply_key(buffer, cursor, key)
+        if action:
+            actions.append(action)
+        i += 1
+    return buffer, cursor, actions, in_paste
 
 
 def apply_key(buffer: List[str], cursor: int, key: str) -> Tuple[List[str], int, Optional[str]]:
@@ -814,7 +883,9 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
     try:
         tty.setcbreak(fd)
         _debug(f"interactive fd={fd} tty={sys.stdin.isatty()} size={shutil.get_terminal_size((90, 28))}")
-        sys.stdout.write("\033[?25l")
+        sys.stdout.write("\033[?25l" + _ENABLE_BRACKETED_PASTE)
+        sys.stdout.flush()
+        in_paste = False
         while True:
             now = time.monotonic()
             current = _terminal_size()
@@ -835,7 +906,14 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
                 continue
 
             try:
-                data = os.read(fd, 64)
+                chunks = [os.read(fd, 65536)]
+                # Drain any immediately buffered paste chunks so large pastes stay whole
+                while chunks[-1] and select.select([fd], [], [], 0.015)[0]:
+                    more = os.read(fd, 65536)
+                    if not more:
+                        break
+                    chunks.append(more)
+                data = b"".join(chunks)
             except InterruptedError:
                 continue
             if not data:
@@ -844,9 +922,10 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
             _debug(f"keys={data!r} total_bytes={keys_seen}")
 
             done = False
-            for key in _iter_keys(data):
-                buffer, cursor, action = apply_key(buffer, cursor, key)
-                dirty = True
+            parsed_keys = list(_iter_keys(data))
+            buffer, cursor, actions, in_paste = apply_paste_aware_keys(buffer, cursor, parsed_keys, in_paste=in_paste)
+            dirty = True
+            for action in actions:
                 if action == "exit":
                     done = True
                     break
@@ -900,7 +979,7 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
                     last_resp = handled_resp
                     dirty = True
                 elif cmd:
-                    paint(_snapshot(agent, "", 0, f"Running: {cmd} ...", current_telemetry))
+                    paint(_snapshot(agent, "", 0, f"Running: {cmd[:80]} ...", current_telemetry))
                     last_resp = agent.process_command(cmd, voice_output=voice)
                     try:
                         sess_path = config.APP_DIR / "last_session.json"
@@ -926,6 +1005,6 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
         telemetry_thread.join(timeout=1.0)
         _debug(f"exit keys_bytes={keys_seen}")
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        sys.stdout.write("\033[?25h\n")
+        sys.stdout.write(_DISABLE_BRACKETED_PASTE + "\033[?25h\n")
         sys.stdout.flush()
     return last_resp

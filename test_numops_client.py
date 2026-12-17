@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from core.hud import render_hud_snapshot
+from core.hud import _iter_keys, apply_paste_aware_keys, render_hud_snapshot
 from core.numops_client import EvrNumOpsClient
 
 
@@ -93,6 +93,26 @@ class TestEvrNumOpsClient(unittest.TestCase):
         frame = render_hud_snapshot(telemetry=telemetry)
         self.assertIn("EVR-NO", frame)
         self.assertIn("OFFLINE", frame)
+        self.assertIn("NOVA-CLAW // MISSION CONTROL HUD", frame)
+
+    def test_hud_bracketed_paste_and_raw_burst_never_prematurely_submit(self) -> None:
+        # 1. Bracketed paste with CRLF and LF inside
+        raw = b"\x1b[200~first line\r\nsecond line\nthird line\x1b[201~"
+        buf, cur, actions, in_paste = apply_paste_aware_keys([], 0, list(_iter_keys(raw)), in_paste=False)
+        self.assertEqual(actions, [])
+        self.assertFalse(in_paste)
+        self.assertEqual("".join(buf), "first line\nsecond line\nthird line")
+
+        # 2. Manual Enter afterwards submits the ENTIRE prompt as one turn
+        buf, cur, actions2, _ = apply_paste_aware_keys(buf, cur, ["\r"], in_paste=False)
+        self.assertEqual(actions2, ["submit"])
+        self.assertEqual("".join(buf), "first line\nsecond line\nthird line")
+
+        # 3. Raw burst paste without bracketed markers also buffers without premature submit
+        raw_burst = b"alpha line\nbeta line\ngamma line"
+        buf3, cur3, actions3, _ = apply_paste_aware_keys([], 0, list(_iter_keys(raw_burst)), in_paste=False)
+        self.assertEqual(actions3, [])
+        self.assertEqual("".join(buf3), "alpha line\nbeta line\ngamma line")
 
 
 if __name__ == "__main__":

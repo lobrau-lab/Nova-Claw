@@ -250,6 +250,32 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
         return
 
 
+def _read_repl_prompt(prompt_str: str = "\n\033[1;36m✦ claw>\033[0m ") -> str:
+    """Read a single or pasted multi-line prompt as ONE message (prevents paste chunk-splitting)."""
+    import select as _select
+
+    first = input(prompt_str)
+    lines = [first.replace("\x1b[200~", "").replace("\x1b[201~", "")]
+    # If the user pasted a multi-line block, additional lines are already buffered on stdin.
+    if sys.stdin.isatty():
+        while True:
+            try:
+                ready = _select.select([sys.stdin], [], [], 0.05)[0]
+            except Exception:
+                break
+            if not ready:
+                break
+            nxt = sys.stdin.readline()
+            if not nxt:
+                break
+            cleaned = nxt.rstrip("\r\n").replace("\x1b[200~", "").replace("\x1b[201~", "")
+            lines.append(cleaned)
+    full = "\n".join(lines).strip()
+    if len(lines) > 1:
+        print(f"  \033[90m[Captured pasted prompt: {len(lines)} lines, {len(full)} chars as 1 turn]\033[0m")
+    return full
+
+
 def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
     assistant = _build_assistant_from_args(args) if args else NovaVoiceAssistant()
     restored = 0 if getattr(args, "new_session", False) else _load_session(assistant)
@@ -268,16 +294,21 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
         readline.parse_and_bind("tab: complete")
     except Exception:
         pass
-    print("\033[1;35m╭────────────────────────────────────────────────────────────────────╮\033[0m")
-    print("\033[1;35m│\033[0m  \033[1;37m🐺 CLAW / NOVA · Interactive Agent REPL (Apple M5 MLX)\033[0m            \033[1;35m│\033[0m")
-    print("\033[1;35m│\033[0m  Type `/` for all options · /settings · /skills · /model · /hud    \033[1;35m│\033[0m")
-    print("\033[1;35m│\033[0m  Full parity with claw-hub · /clear · /jobs · /continue · /exit    \033[1;35m│\033[0m")
-    print("\033[1;35m╰────────────────────────────────────────────────────────────────────╯\033[0m")
+    from core.numops_client import EvrNumOpsClient
+    _numops = EvrNumOpsClient(timeout=0.35)
+    _snap_res = _numops.fetch_snapshot()
+    _evr_line = EvrNumOpsClient.format_hud_line(_snap_res).strip()
+    print("\033[1;35m╭────────────────────────────────────────────────────────────────────────╮\033[0m")
+    print("\033[1;35m│\033[0m  \033[1;37m✦ 🐺 NOVA-CLAW · Interactive Agent REPL (Apple M5 MLX + ANE)\033[0m          \033[1;35m│\033[0m")
+    print("\033[1;35m│\033[0m  `/` options · /monitor · /hud · /settings · /skills · /model · /exit  \033[1;35m│\033[0m")
+    print("\033[1;35m│\033[0m  Multiline paste protected · Full EVR-NO live telemetry active         \033[1;35m│\033[0m")
+    print("\033[1;35m╰────────────────────────────────────────────────────────────────────────╯\033[0m")
+    print(f"\033[36m{_evr_line}\033[0m")
     if restored:
         print(f"\033[90m[Resumed persistent session: {restored} prior messages · use /new to start fresh]\033[0m")
     while True:
         try:
-            line = input("\n\033[1;34mclaw>\033[0m ").strip()
+            line = _read_repl_prompt()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting REPL.")
             break
@@ -288,8 +319,14 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
         if line == "/hud":
             run_hud(assistant=assistant, once=False, voice=voice)
             continue
+        if line in ("/monitor", "/numops") or line.startswith(("/monitor ", "/numops ")):
+            parts = line.split()
+            win = parts[1] if len(parts) > 1 else "all"
+            print(EvrNumOpsClient.format_monitor_panel(_numops.fetch_snapshot(window=win)))
+            continue
         if line == "/status":
             cmd_status()
+            print(EvrNumOpsClient.format_monitor_panel(_numops.fetch_snapshot()))
             continue
         if line == "/jobs":
             cmd_jobs()
@@ -307,7 +344,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
         if st.get("tokens_per_sec"):
             print(f"  \033[90m[{st.get('eval_count', 0)} tok · {st['tokens_per_sec']} tok/s · {st.get('duration_sec', 0)}s]\033[0m")
         elif st.get("tokens_saved"):
-            print(f"  \033[90m[Static Router · Saved ~{st['tokens_saved']} tok]\033[0m")
+            print(f"  \033[90m[Zero-Token Router · Saved ~{st['tokens_saved']} tok]\033[0m")
         print(f"\033[1;32mNova:\033[0m {ans}")
 
 
