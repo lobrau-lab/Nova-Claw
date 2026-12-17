@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Nova-Claw - Open-Source Whisper Speech Recognition (STT)
-Supports mlx-whisper, openai-whisper, faster-whisper, and whisper.cpp CLI
-with configurable models and --additional-flags pass-through.
+Supports whisperkit-cli (Apple Neural Engine / CoreML), mlx-whisper,
+openai-whisper, faster-whisper, and whisper.cpp CLI with configurable
+models and --additional-flags pass-through.
 """
 
 import os
@@ -67,6 +68,8 @@ class LocalSpeechRecognizer:
     def _detect_backend(self) -> str:
         if self.requested_backend != "auto":
             return self.requested_backend
+        if shutil.which("whisperkit-cli"):
+            return "whisperkit_ane"
         try:
             import mlx_whisper
             return "mlx_whisper"
@@ -86,6 +89,24 @@ class LocalSpeechRecognizer:
             return "whisper_cpp"
         return "fallback_simulated"
 
+    @staticmethod
+    def _parse_whisperkit_stdout(stdout: str) -> str:
+        """Strip WhisperKit CLI progress/timestamp prefixes and return clean transcript text."""
+        import re
+        lines = []
+        for raw in (stdout or "").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(("Downloading", "Loading", "Initializing", "Transcribing", "Audio ", "Real-time")):
+                continue
+            # Strip optional [00:00:00.000 --> 00:00:02.000] timestamp prefix
+            line = re.sub(r"^\[[0-9:.]+\s*-->\s*[0-9:.]+\]\s*", "", line)
+            line = re.sub(r"<\|[^|]+\|>", "", line).strip()
+            if line:
+                lines.append(line)
+        return " ".join(lines).strip()
+
     def transcribe_audio_file(self, audio_path: Path) -> str:
         """Transcribes a .wav or .m4a audio file to text using open-source Whisper."""
         if not audio_path.exists():
@@ -96,6 +117,28 @@ class LocalSpeechRecognizer:
             if "/" in self.model_name
             else f"mlx-community/whisper-{self.model_name}"
         )
+
+        if self._backend == "whisperkit_ane":
+            bin_path = shutil.which("whisperkit-cli")
+            if not bin_path:
+                return "[whisperkit_ane error: whisperkit-cli not found on PATH]"
+            cmd = [
+                bin_path,
+                "transcribe",
+                "--audio-path",
+                str(audio_path),
+                "--model",
+                self.model_name,
+                *self.additional_flags,
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                    return f"[whisperkit_ane error: {err_msg}]"
+                return self._parse_whisperkit_stdout(proc.stdout)
+            except Exception as exc:
+                return f"[whisperkit_ane error: {exc}]"
 
         if self._backend == "mlx_whisper":
             try:

@@ -196,8 +196,55 @@ class MiniLMEmbedder(BaseEmbedder):
         return [float(x) for x in arr.tolist()]
 
 
+class EvrAneEmbedder(BaseEmbedder):
+    """Calls evrd POST /v1/embeddings (model=evr/ane-embed) running on M5 Apple Neural Engine.
+
+    Falls back automatically to FastHashEmbedder if evrd or evr/ane-embed is unreachable.
+    """
+
+    version = "evr-ane-embed-v1"
+    dim = 384
+
+    def __init__(
+        self,
+        model: str = "evr/ane-embed",
+        base_url: Optional[str] = None,
+        timeout: float = 2.0,
+    ) -> None:
+        self.model = model
+        self.base_url = (base_url or os.environ.get("EVR_BASE_URL", "http://127.0.0.1:8080")).rstrip("/")
+        self.timeout = timeout
+        self._fallback = FastHashEmbedder(dim=256)
+
+    def encode_one(self, text: str) -> List[float]:
+        import urllib.request
+
+        payload = json.dumps({"model": self.model, "input": [text]}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/embeddings",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if resp.status == 200:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    items = body.get("data") or []
+                    if items and isinstance(items[0], dict) and items[0].get("embedding"):
+                        vec = [float(x) for x in items[0]["embedding"]]
+                        self.dim = len(vec)
+                        return vec
+        except Exception:
+            pass
+        return self._fallback.encode_one(text)
+
+
 def create_default_embedder() -> BaseEmbedder:
+    embed_model = os.environ.get("NOVA_EMBED_MODEL", "").strip()
     pref = os.environ.get("NOVA_CASCADE_EMBEDDER", "hash").strip().lower()
+    if embed_model or pref in ("evr-ane", "ane"):
+        return EvrAneEmbedder(model=embed_model or "evr/ane-embed")
     if pref == "minilm":
         try:
             return MiniLMEmbedder()
