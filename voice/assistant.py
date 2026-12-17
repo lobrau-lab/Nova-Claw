@@ -24,6 +24,8 @@ from core.static_router import StaticDecisionRouter, save_note_to_desktop
 from core.cognitive_cascade import CognitiveCascade
 from core.semantic_cascade import SemanticMemoizationCascade
 from core.lexical_cascade_router import LexicalCascadeRouter
+from core.nl_settings_router import NaturalLanguageSettingsRouter
+from core.session_logger import MarkdownSessionLogger
 from core.duel_mode import DuelChallengeManager
 from core.smack_thesaurus import SmackThesaurus
 from core.if_helpers import ConversationalIfEngine
@@ -153,6 +155,7 @@ class NovaVoiceAssistant:
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
         self.repeat_escalator = RepeatEscalator()
         self.improvement_telemetry = ImprovementTelemetry()
+        self.session_logger = MarkdownSessionLogger()
         self._register_default_skills()
 
     def _ensure_cognitive_components(self) -> None:
@@ -181,6 +184,8 @@ class NovaVoiceAssistant:
         self._last_turn_tools = []
         if hasattr(self, "memory_manager") and hasattr(self.memory_manager, "save_short_term_pool"):
             self.memory_manager.save_short_term_pool([])
+        if hasattr(self, "session_logger") and self.session_logger is not None:
+            self.session_logger.start_new_session()
 
     def get_agent_card(self) -> Dict[str, Any]:
         """Returns the Google A2A-compliant AgentCard (/.well-known/agent.json)."""
@@ -1399,7 +1404,40 @@ class NovaVoiceAssistant:
         2. Auto-tuned MLX model inference with dynamic tool schemas.
         3. Iterative tool execution under +5% strict constraints.
         4. Google A2A Agent-to-User structured response & trace recording.
+        5. Automatic Markdown session transcript logging (`nova-session-###.md`).
         """
+        t0 = time.perf_counter()
+        response = self._process_command_impl(
+            user_text,
+            voice_output=voice_output,
+            max_steps=max_steps,
+            resume_task_id=resume_task_id,
+            cancel_event=cancel_event,
+        )
+        logger = getattr(self, "session_logger", None)
+        if logger is not None and not getattr(self, "_in_subtask", False):
+            try:
+                model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "")
+                logger.log_turn(
+                    user_text,
+                    response,
+                    model_name=model_name,
+                    stats=getattr(self, "last_stats", None),
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    resume_task_id=resume_task_id,
+                )
+            except Exception:
+                pass
+        return response
+
+    def _process_command_impl(
+        self,
+        user_text: str,
+        voice_output: bool = True,
+        max_steps: Optional[int] = None,
+        resume_task_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> str:
         if not resume_task_id:
             stripped_cmd = (user_text or "").strip()
             if not stripped_cmd:
@@ -1663,6 +1701,21 @@ class NovaVoiceAssistant:
                 if voice_output and hasattr(self, "tts"):
                     self.tts.speak(final_content)
                 return final_content
+
+            if not lookup_force_llm and not low_cmd.startswith("/"):
+                nl_settings = getattr(self, "nl_settings_router", None)
+                if nl_settings is None:
+                    nl_settings = NaturalLanguageSettingsRouter()
+                    self.nl_settings_router = nl_settings
+                settings_hit = nl_settings.evaluate(stripped_cmd, assistant=self)
+                if settings_hit and settings_hit.get("matched"):
+                    final_content = str(settings_hit["reply"])
+                    self.history.append({"role": "user", "content": user_text})
+                    self.history.append({"role": "assistant", "content": final_content})
+                    self.last_stats = {"tokens_saved": 96, "source": str(settings_hit["rule_id"])}
+                    if voice_output and hasattr(self, "tts"):
+                        self.tts.speak(final_content)
+                    return final_content
 
             if not lookup_force_llm and not low_cmd.startswith(("/smack", "/lookup", "/webster", "/urban", "/unique", "/good", "/bad", "/insights", "/cascade", "/if", "/duel")):
                 lex_router = getattr(self, "lexical_router", None)
