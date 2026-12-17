@@ -345,6 +345,7 @@ class ModelResidencyManager:
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
+                "X-EVR-Agent": "nova-claw",
                 **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
             },
             method="POST",
@@ -608,6 +609,7 @@ def diagnose_evr_generation(
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
+            "X-EVR-Agent": "nova-claw",
             **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
         },
         method="POST",

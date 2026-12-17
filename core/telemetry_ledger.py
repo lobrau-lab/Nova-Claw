@@ -386,6 +386,7 @@ class TelemetryEmitter:
 
     def correlation_headers(self) -> Dict[str, str]:
         return {
+            "X-EVR-Agent": "nova-claw",
             "X-EVR-Session": self.session_id,
             "X-EVR-Task": self.current_task_id,
             "X-EVR-Run": self.run_id,

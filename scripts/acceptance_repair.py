@@ -204,7 +204,7 @@ def _diff_summary(before: str, after: str) -> str:
 
 def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) -> Dict[str, Any]:
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="evr_accept_spark_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="evr_accept_spark_", dir="/tmp") as tmp:
         work_dir = Path(tmp).resolve()
         mod_path, _ = _seed_workspace(work_dir)
         pre_ok, _ = _run_regression_tests(work_dir)
@@ -229,8 +229,10 @@ def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) 
             spark_bin = SPARK_REPO / "target" / "debug" / "local-spark-agent"
 
         goal = (
-            "Read ledger_math.py and test_ledger_math.py. Fix both bugs in ledger_math.py "
-            "using write_file so all 4 tests in test_ledger_math.py pass, then finish with a brief summary."
+            "Read ledger_math.py and test_ledger_math.py using read_file. "
+            "Then you MUST call write_file to overwrite ledger_math.py with BOTH bugs fixed "
+            "so all 4 tests in test_ledger_math.py pass. Do NOT return final_answer until "
+            "after write_file succeeds."
         )
         env = os.environ.copy()
         env["EVR_BASE_URL"] = base_url
@@ -242,6 +244,7 @@ def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) 
             [str(spark_bin), goal],
             cwd=str(work_dir),
             env=env,
+            input="y\ny\ny\ny\ny\n",
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -270,6 +273,7 @@ def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) 
             "exit_code": proc.returncode,
             "diff": _diff_summary(BROKEN_MODULE, after_src),
             "test_tail": post_out.splitlines()[-3:] if post_out else [],
+            "stdout_tail": (proc.stdout or "").splitlines()[-6:],
             "stderr_tail": (proc.stderr or "").splitlines()[-4:],
         }
 
@@ -277,7 +281,7 @@ def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) 
 def run_nova_runner(base_url: str, model: str, token: str) -> Dict[str, Any]:
     t0 = time.monotonic()
     sys.path.insert(0, str(NOVA_REPO))
-    with tempfile.TemporaryDirectory(prefix="evr_accept_nova_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="evr_accept_nova_", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
         work_dir = root / "workspace"
         fake_home = root / "home"
@@ -312,11 +316,17 @@ def run_nova_runner(base_url: str, model: str, token: str) -> Dict[str, Any]:
         )
 
         prompt = (
-            f"In workspace {work_dir}, read ledger_math.py and test_ledger_math.py, "
-            f"fix both bugs in {mod_path}, and run `python3 -m unittest -v test_ledger_math.py` "
-            f"in {work_dir} to verify all 4 tests pass."
+            "Read ledger_math.py and test_ledger_math.py in the current workspace, "
+            "then call edit_file or write_file (not self_patch) to fix BOTH bugs in ledger_math.py, "
+            "and then run `python3 -m unittest -v test_ledger_math.py` with run_terminal_command "
+            "to confirm all 4 tests pass before giving your final reply."
         )
-        reply = assistant.process_command(prompt)
+        prev_cwd = os.getcwd()
+        os.chdir(str(work_dir))
+        try:
+            reply = assistant.process_command(prompt, voice_output=False, max_steps=12)
+        finally:
+            os.chdir(prev_cwd)
         assistant.semantic_cascade.close()
 
         after_src = mod_path.read_text(encoding="utf-8")
@@ -332,7 +342,7 @@ def run_nova_runner(base_url: str, model: str, token: str) -> Dict[str, Any]:
         return {
             "runner": "nova-claw",
             "model": model,
-            "passed": bool(post_ok and patched and event_delta > 0),
+            "passed": bool(post_ok and patched and nova_delta > 0),
             "pre_test_failed": not pre_ok,
             "patched": patched,
             "post_test_passed": post_ok,
