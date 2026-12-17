@@ -1080,7 +1080,16 @@ class NovaVoiceAssistant:
         timeout: int = config.DEFAULT_COMMAND_TIMEOUT_SECONDS,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
-        target_dir = str(workdir or Path.cwd())
+        if workdir:
+            effective_workdir = str(Path(workdir).expanduser())
+        else:
+            cwd = Path.cwd()
+            if is_path_in_approved_workspace(cwd):
+                effective_workdir = str(cwd)
+            else:
+                roots = getattr(config, "WORKSPACE_ROOTS", None) or []
+                effective_workdir = str(roots[0]) if roots else str(Path(__file__).resolve().parent.parent)
+        target_dir = effective_workdir
         denied = self._check_perm("shell_exec", path=target_dir)
         if denied:
             self._emit_telemetry("security.policy_denied", "shell_exec", status="denied", tool_name="execute_command", metadata={"workdir": target_dir})
@@ -1088,15 +1097,16 @@ class NovaVoiceAssistant:
         def _exec() -> str:
             t0 = time.perf_counter()
             self._emit_telemetry("terminal.command.started", "execute_command", status="started", tool_name="execute_command", metadata={"workdir": target_dir})
-            res = self.governor.run(command, working_directory=workdir, timeout=timeout, cancel_event=cancel_event)
+            res = self.governor.run(command, working_directory=effective_workdir, timeout=timeout, cancel_event=cancel_event)
             lat = (time.perf_counter() - t0) * 1000.0
+            tel_status = "success" if res.success() else ("denied" if res.status == "BLOCKED" else "error")
             self._emit_telemetry(
                 "terminal.command.completed",
                 "execute_command",
-                status="success" if res.success() else "error",
+                status=tel_status,
                 tool_name="execute_command",
                 latency_ms=lat,
-                metadata={"exit_code": res.exit_code, "workdir": target_dir},
+                metadata={"exit_code": res.exit_code, "job_status": res.status, "failure_class": res.failure_class, "workdir": target_dir},
             )
             out = (res.stdout or "").strip()
             err = (res.stderr or "").strip()

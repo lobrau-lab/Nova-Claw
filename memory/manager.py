@@ -285,6 +285,30 @@ class MemoryManager:
             return ""
         return self.path.read_text(encoding="utf-8", errors="replace")[-max_chars:]
 
+    @staticmethod
+    def _clean_compacted_markdown(text: str) -> str:
+        """Strip outer ```markdown code fences and duplicate Long-Term Memory headers (even nested)."""
+        cleaned = (text or "").strip()
+        for _ in range(8):
+            prev = cleaned
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if len(lines) >= 2 and lines[-1].strip() == "```":
+                    cleaned = "\n".join(lines[1:-1]).strip()
+            out_lines = []
+            skipping_header = True
+            for ln in cleaned.splitlines():
+                s = ln.strip()
+                if skipping_header:
+                    if not s or s == "# Nova-Claw Long-Term Memory" or (s.startswith("_Compacted ") and s.endswith("_")):
+                        continue
+                    skipping_header = False
+                out_lines.append(ln)
+            cleaned = "\n".join(out_lines).strip()
+            if cleaned == prev:
+                break
+        return cleaned
+
     def maybe_compact(self, summarize: Callable[[str], str]) -> bool:
         if not self.path.exists():
             return False
@@ -295,7 +319,8 @@ class MemoryManager:
             return False
 
         source = self.path.read_text(encoding="utf-8", errors="replace")
-        summary = summarize(source[: config.MEMORY_COMPACTION_MAX_CHARS * 2]).strip()
+        raw_summary = summarize(source[: config.MEMORY_COMPACTION_MAX_CHARS * 2]).strip()
+        summary = self._clean_compacted_markdown(raw_summary)
         if not summary:
             return False
         self.path.write_text(
