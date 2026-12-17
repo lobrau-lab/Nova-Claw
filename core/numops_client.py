@@ -175,6 +175,13 @@ class EvrNumOpsClient:
             f"- **Hardware Utilization:** CPU=`{_fmt_num(hw.get('cpu_percent'), '%')}` | RAM=`{_fmt_num(hw.get('ram_percent'), '%')}` (`{_fmt_num(hw.get('ram_used_mb'), ' MB', 0)}` / `{_fmt_num(hw.get('ram_total_mb'), ' MB', 0)}`) | GPU=`{_fmt_num(hw.get('gpu_percent'), '%')}` | VRAM=`{_fmt_num(hw.get('vram_percent'), '%')}` | Power=`{_fmt_num(hw.get('power_draw_watts'), 'W')}` ({hw.get('power_measurement_mode', 'estimated')}) | Free Disk=`{_fmt_num(hw.get('free_storage_percent'), '%')}` (`{_fmt_num(hw.get('free_storage_gb'), ' GB')}`)",
             f"- **EVR Cost Operations ({cost.get('measurement_mode', 'estimated')} @ ${cost.get('electricity_rate_usd_per_kwh', 0.15)}/kWh):** live=`${_fmt_num(cost.get('current_hourly_usd'), '/hr', 4)}` | total=`{cost.get('total_energy_kwh', 0.0):.6f} kWh` (`${cost.get('total_electricity_usd', 0.0):.6f}`) | cost/completed_op=`{_fmt_num(cost.get('cost_per_completed_op_usd'), ' USD', 6)}` | wasted_failed=`${cost.get('wasted_failed_usd', 0.0):.6f}`",
         ]
+        tco = cost.get("hardware_tco")
+        if isinstance(tco, dict):
+            lines.append(
+                f"- **Hardware TCO ({tco.get('provenance', 'configured_tco')}, ${tco.get('hardware_purchase_usd', 0):,.0f} over {tco.get('lifespan_years', 4)}y @ {tco.get('daily_active_hours', 8)}h/day):** "
+                f"depreciation=`${_fmt_num(tco.get('depreciation_hourly_usd'), '/hr', 4)}` | combined=`${_fmt_num(tco.get('combined_hourly_usd'), '/hr', 4)}` | "
+                f"window_combined=`${tco.get('combined_window_usd', 0.0):.6f}` | combined/op=`{_fmt_num(tco.get('combined_cost_per_completed_op_usd'), ' USD', 6)}`"
+            )
         by_model = inf.get("by_model") or {}
         if by_model:
             model_bits = [

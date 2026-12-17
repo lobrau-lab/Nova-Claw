@@ -23,6 +23,15 @@ DESKTOP_STORAGE_DIR = Path(
 RESEARCH_STORAGE_DIR = Path(
     os.getenv("NOVA_RESEARCH_DIR", str(DESKTOP_DIR / "Nova-Claw_Research"))
 ).expanduser()
+SESSION_LOG_DIR = Path(
+    os.getenv("NOVA_SESSION_LOG_DIR", str(Path.home() / "projects" / "Nova-Claw_Sessions"))
+).expanduser()
+SESSION_LOG_ENABLED = os.getenv("NOVA_SESSION_LOG_ENABLED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 
 WORKSPACE_ROOTS = [
     Path.home() / "workspace",
