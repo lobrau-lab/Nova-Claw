@@ -26,6 +26,7 @@ from core.semantic_cascade import SemanticMemoizationCascade
 from core.lexical_cascade_router import LexicalCascadeRouter
 from core.nl_settings_router import NaturalLanguageSettingsRouter
 from core.session_logger import MarkdownSessionLogger
+from core.telemetry_ledger import TelemetryEmitter
 from core.duel_mode import DuelChallengeManager
 from core.smack_thesaurus import SmackThesaurus
 from core.if_helpers import ConversationalIfEngine
@@ -1059,6 +1060,17 @@ class NovaVoiceAssistant:
             indent=2,
         )
 
+    def _emit_telemetry(self, event_type: str, operation: str, **kwargs: Any) -> None:
+        """Strictly observational event hook; never alters permissions, policy, or execution."""
+        try:
+            emitter = getattr(self, "telemetry_emitter", None)
+            if emitter is None:
+                emitter = TelemetryEmitter()
+                self.telemetry_emitter = emitter
+            emitter.emit(event_type, operation, **kwargs)
+        except Exception:
+            pass
+
     def _handle_terminal_command(
         self,
         command: str,
@@ -1069,9 +1081,21 @@ class NovaVoiceAssistant:
         target_dir = str(workdir or Path.cwd())
         denied = self._check_perm("shell_exec", path=target_dir)
         if denied:
+            self._emit_telemetry("security.policy_denied", "shell_exec", status="denied", tool_name="execute_command", metadata={"workdir": target_dir})
             return denied
         def _exec() -> str:
+            t0 = time.perf_counter()
+            self._emit_telemetry("terminal.command.started", "execute_command", status="started", tool_name="execute_command", metadata={"workdir": target_dir})
             res = self.governor.run(command, working_directory=workdir, timeout=timeout, cancel_event=cancel_event)
+            lat = (time.perf_counter() - t0) * 1000.0
+            self._emit_telemetry(
+                "terminal.command.completed",
+                "execute_command",
+                status="success" if res.success() else "error",
+                tool_name="execute_command",
+                latency_ms=lat,
+                metadata={"exit_code": res.exit_code, "workdir": target_dir},
+            )
             out = (res.stdout or "").strip()
             err = (res.stderr or "").strip()
             combined = f"{out}\n{err}".strip() if (out and err) else (out or err)
@@ -1091,13 +1115,17 @@ class NovaVoiceAssistant:
         raw_p = Path(path).expanduser()
         denied = self._check_perm("file_read", path=raw_p)
         if denied:
+            self._emit_telemetry("security.policy_denied", "file_read", status="denied", tool_name="read_file", metadata={"path": str(raw_p)})
             return denied
+        t0 = time.perf_counter()
         p = validate_workspace_path(raw_p, operation="read")
         if not p.is_file():
+            self._emit_telemetry("filesystem.read", "read_file", status="error", tool_name="read_file", latency_ms=(time.perf_counter() - t0) * 1000.0, metadata={"path": str(p), "reason": "not_found"})
             return f"Error: File not found: {p}"
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         start = max(1, int(offset)) - 1
         sliced = lines[start:start + int(limit)]
+        self._emit_telemetry("filesystem.read", "read_file", status="success", tool_name="read_file", latency_ms=(time.perf_counter() - t0) * 1000.0, metadata={"path": str(p), "lines": len(sliced)})
         return "\n".join(f"{start + i + 1}: {line}" for i, line in enumerate(sliced))
 
     def _handle_write_file(self, path: str, content: str) -> str:
@@ -1109,11 +1137,14 @@ class NovaVoiceAssistant:
             raw_path = dest_dir / (raw_path.name if raw_path.suffix else f"{raw_path.name}.md")
         denied = self._check_perm("file_write", path=raw_path)
         if denied:
+            self._emit_telemetry("security.policy_denied", "file_write", status="denied", tool_name="write_file", metadata={"path": str(raw_path)})
             return denied
         p = validate_workspace_path(raw_path, operation="write")
         def _write() -> str:
+            t0 = time.perf_counter()
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
+            self._emit_telemetry("filesystem.write", "write_file", status="success", tool_name="write_file", latency_ms=(time.perf_counter() - t0) * 1000.0, metadata={"path": str(p), "bytes": len(content)})
             return f"Wrote {len(content)} bytes to {p}"
         return self._run_with_arbiter_gate(
             "write_file",
@@ -1407,6 +1438,10 @@ class NovaVoiceAssistant:
         5. Automatic Markdown session transcript logging (`nova-session-###.md`).
         """
         t0 = time.perf_counter()
+        if not getattr(self, "_in_subtask", False):
+            emitter = getattr(self, "telemetry_emitter", None)
+            if emitter is not None:
+                emitter.start_task(resume_task_id)
         response = self._process_command_impl(
             user_text,
             voice_output=voice_output,
@@ -1414,16 +1449,30 @@ class NovaVoiceAssistant:
             resume_task_id=resume_task_id,
             cancel_event=cancel_event,
         )
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "")
+        stats = getattr(self, "last_stats", None) or {}
+        if not getattr(self, "_in_subtask", False):
+            self._emit_telemetry(
+                "agent.decision",
+                "process_command",
+                status="success",
+                model=model_name or None,
+                latency_ms=duration_ms,
+                metadata={
+                    "source": str(stats.get("source", "llm")),
+                    "tokens_saved": int(stats.get("tokens_saved", 0) or 0),
+                },
+            )
         logger = getattr(self, "session_logger", None)
         if logger is not None and not getattr(self, "_in_subtask", False):
             try:
-                model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "")
                 logger.log_turn(
                     user_text,
                     response,
                     model_name=model_name,
-                    stats=getattr(self, "last_stats", None),
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    stats=stats,
+                    duration_ms=duration_ms,
                     resume_task_id=resume_task_id,
                 )
             except Exception:
