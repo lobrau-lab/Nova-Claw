@@ -54,6 +54,7 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/skills", "Browse all Hermes, OpenCode, OMP, Obsidian & Dev skills (0 idle ctx)"),
     ("/status", "Show RAM, context window, active model, lease & job status"),
     ("/monitor", "Live EVR-Universe Numerical Operations & Cost dashboard (/monitor [1h|24h|all])"),
+    ("/umecp", "UMECP Model Engineering Control Plane (/umecp [nodes|reconcile|audit|promote|rollback])"),
     ("/jobs", "List recent governor jobs"),
     ("/continue", "Resume a paused task (/continue <task_id>)"),
     ("/discard-task", "Discard a paused task (/discard-task <task_id>)"),

@@ -28,6 +28,7 @@ from core.nl_settings_router import NaturalLanguageSettingsRouter
 from core.session_logger import MarkdownSessionLogger
 from core.telemetry_ledger import TelemetryEmitter
 from core.numops_client import EvrNumOpsClient
+from core.umecp_client import UmecpClient
 from core.duel_mode import DuelChallengeManager
 from core.smack_thesaurus import SmackThesaurus
 from core.if_helpers import ConversationalIfEngine
@@ -1714,6 +1715,17 @@ class NovaVoiceAssistant:
                 self.history.append({"role": "user", "content": user_text})
                 self.history.append({"role": "assistant", "content": final_content})
                 self.last_stats = {"tokens_saved": 128, "source": "improvement_telemetry"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
+            if low_cmd == "/umecp" or low_cmd.startswith("/umecp "):
+                umecp = getattr(self, "umecp_client", None) or UmecpClient()
+                self.umecp_client = umecp
+                final_content = umecp.handle_command(stripped_cmd[6:].strip())
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "umecp_console"}
                 if voice_output and hasattr(self, "tts"):
                     self.tts.speak(final_content)
                 return final_content
