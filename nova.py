@@ -29,7 +29,7 @@ from core.model_manager import (
     select_and_tune_model,
     download_model_weights,
 )
-from core.hud import run_hud
+from core.hud import run_hud, handle_hud_command, SLASH_COMMANDS
 from core.model_discovery import (
     apply_fastest_accurate_tuning,
     discover_inference_servers,
@@ -255,10 +255,23 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
     restored = 0 if getattr(args, "new_session", False) else _load_session(assistant)
     if getattr(args, "new_session", False):
         _clear_session()
+    try:
+        import readline
+        _slash_names = [c for c, _ in SLASH_COMMANDS]
+        def _slash_completer(text: str, state: int) -> Optional[str]:
+            if not text.startswith("/"):
+                return None
+            opts = [c for c in _slash_names if c.startswith(text.lower())]
+            return opts[state] if state < len(opts) else None
+        readline.set_completer_delims(" \t\n")
+        readline.set_completer(_slash_completer)
+        readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
     print("\033[1;35m╭────────────────────────────────────────────────────────────────────╮\033[0m")
     print("\033[1;35m│\033[0m  \033[1;37m🐺 CLAW / NOVA · Interactive Agent REPL (Apple M5 MLX)\033[0m            \033[1;35m│\033[0m")
-    print("\033[1;35m│\033[0m  Commands: /clear, /status, /hud, /jobs, /model <name>, /note     \033[1;35m│\033[0m")
-    print("\033[1;35m│\033[0m            /continue <id>, /discard-task <id>, /exit               \033[1;35m│\033[0m")
+    print("\033[1;35m│\033[0m  Type `/` for all options · /settings · /skills · /model · /hud    \033[1;35m│\033[0m")
+    print("\033[1;35m│\033[0m  Full parity with claw-hub · /clear · /jobs · /continue · /exit    \033[1;35m│\033[0m")
     print("\033[1;35m╰────────────────────────────────────────────────────────────────────╯\033[0m")
     if restored:
         print(f"\033[90m[Resumed persistent session: {restored} prior messages · use /new to start fresh]\033[0m")
@@ -272,53 +285,22 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
             continue
         if line in ("/exit", "/quit"):
             break
-        if line in ("/clear", "/new"):
-            assistant.reset_history()
-            _clear_session()
-            print("Conversation history cleared.")
+        if line == "/hud":
+            run_hud(assistant=assistant, once=False, voice=voice)
             continue
         if line == "/status":
             cmd_status()
             continue
-        if line == "/hud":
-            run_hud(assistant=assistant, once=False, voice=voice)
-            continue
         if line == "/jobs":
             cmd_jobs()
             continue
-        if line.startswith("/model"):
-            arg = line.partition(" ")[2].strip()
-            if not arg or arg == "list":
-                cmd_model("list")
-            else:
-                server_models = list_omlx_models()
-                target = arg
-                backend = None
-                if arg.isdigit() and server_models:
-                    idx = int(arg) - 1
-                    if 0 <= idx < len(server_models):
-                        target = server_models[idx]["id"]
-                        backend = "omlx"
-                elif any(e["id"] == arg for e in server_models):
-                    backend = "omlx"
-                tuned = select_and_tune_model(target, backend=backend)
-                assistant.residency.model_name = tuned["model_name"]
-                assistant.residency.backend = tuned["backend"]
-                print(f"Switched & auto-tuned model: {tuned['model_name']} ({tuned['family']})")
-            continue
-        if line.startswith("/note "):
-            note_body = line.partition(" ")[2].strip()
-            p = save_note_to_desktop(title=f"repl_note_{int(time.time())}", content=note_body)
-            print(f"Saved note to Desktop folder: {p}")
-            continue
-        if line.startswith("/continue "):
-            task_id = line.partition(" ")[2].strip()
-            ans = assistant.resume_task(task_id, voice_output=voice)
-            print(f"\033[1;32mNova:\033[0m {ans}")
-            continue
-        if line.startswith("/discard-task "):
-            cmd_discard_task(line.partition(" ")[2].strip())
-            continue
+        if line.startswith("/"):
+            should_exit, handled_resp = handle_hud_command(assistant, line)
+            if should_exit:
+                break
+            if handled_resp is not None:
+                print(handled_resp)
+                continue
         ans = assistant.process_command(line, voice_output=voice)
         _save_session(assistant)
         st = assistant.last_stats

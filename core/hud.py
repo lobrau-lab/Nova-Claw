@@ -39,6 +39,193 @@ _PROMPT = " claw-hud> "
 _REFRESH_SECONDS = 1.0
 _DEBUG_LOG = "/tmp/nova_hud_debug.log" if os.getenv("NOVA_HUD_DEBUG") else None
 
+SLASH_COMMANDS: List[Tuple[str, str]] = [
+    ("/settings", "View/edit context, max_tokens, temperature, memory_chars, thinking, auto_tune"),
+    ("/options", "Open interactive options & settings tabs (alias of /settings)"),
+    ("/model", "List, switch, or auto-tune EVR models (/model list|auto|<name>)"),
+    ("/skills", "Browse all Hermes, OpenCode, OMP, Obsidian & Dev skills (0 idle ctx)"),
+    ("/status", "Show RAM, context window, active model, lease & job status"),
+    ("/jobs", "List recent governor jobs"),
+    ("/continue", "Resume a paused task (/continue <task_id>)"),
+    ("/discard-task", "Discard a paused task (/discard-task <task_id>)"),
+    ("/note", "Save a note directly to ~/Desktop/DeepClaw_Notes"),
+    ("/obsidian", "Sync or search your Obsidian 2nd-brain vault"),
+    ("/outbox", "Inspect/retry Arbiter outbox effects"),
+    ("/tools", "Scan or search installed system CLIs & macOS apps"),
+    ("/minutes", "Record dictation minutes to Desktop"),
+    ("/duel", "Co-evolutionary 0-token Duel Mode (/duel on|off|bad|stats)"),
+    ("/lookup", "macOS Dictionary/Thesaurus/Wikipedia lookup"),
+    ("/urban", "Urban Dictionary slang lookup & cache"),
+    ("/smack", "Creative writing thesaurus & definition expander"),
+    ("/webster", "Webster dictionary input expander"),
+    ("/cascade", "Semantic memoization cascade controls"),
+    ("/if", "Deterministic if-helper rules"),
+    ("/unique", "Anti-self-plagiarism repeat escalator"),
+    ("/good", "Mark last turn as good in improvement telemetry"),
+    ("/bad", "Flag last turn as bad (/bad [note])"),
+    ("/insights", "Show live improvement telemetry insights"),
+    ("/janitor", "Clean Python caches & stale temp files"),
+    ("/solo-level", "Run self-analysis & write report"),
+    ("/update", "Apply queued fixes from solo-level report"),
+    ("/github", "Test-gate & push updates to origin main"),
+    ("/license", "Show commercial license status"),
+    ("/clear", "Clear conversation history"),
+    ("/new", "Start a fresh session"),
+    ("/help", "Show full command reference"),
+    ("/exit", "Quit HUD / REPL"),
+]
+
+
+def filter_slash_commands(query: str) -> List[Tuple[str, str]]:
+    """Filter SLASH_COMMANDS by prefix or keyword so typing '/' pops up all options."""
+    q = (query or "").strip().lower()
+    if not q or q == "/":
+        return list(SLASH_COMMANDS)
+    token = q.split()[0]
+    word = token.lstrip("/")
+    starts = [(c, d) for c, d in SLASH_COMMANDS if c.lower().startswith(token)]
+    contains = [(c, d) for c, d in SLASH_COMMANDS if (c, d) not in starts and (word in c.lower() or word in d.lower())]
+    return starts + contains
+
+
+def format_slash_menu(query: str = "") -> str:
+    matches = filter_slash_commands(query)
+    if not matches:
+        return f"No slash commands matched '{query}'. Type `/` to see all options."
+    lines = ["Available Slash Commands & Options (type a command or `/settings <tab>`):"]
+    for cmd, desc in matches:
+        lines.append(f"  {cmd:<15} {desc}")
+    return "\n".join(lines)
+
+
+def _format_settings_overview(agent, tab: str = "") -> str:
+    active_model = getattr(getattr(agent, "residency", None), "model_name", config.DEFAULT_MODEL)
+    profile = get_harness_profile(active_model)
+    native_ctx = int(profile.max_context_tokens)
+    active_ctx = int(getattr(config, "MAX_CONTEXT_TOKENS", 32768))
+    mem_cap = int(getattr(config, "MEMORY_INJECT_MAX_CHARS", 1200))
+    max_tok = int(os.getenv("NOVA_EVR_MAX_TOKENS", str(profile.max_tokens)))
+    temp = float(os.getenv("NOVA_AUTO_TEMPERATURE", str(profile.temperature)))
+    thinking = os.getenv("NOVA_ENABLE_THINKING", "1" if profile.enable_thinking else "0") == "1"
+    tab_low = (tab or "").strip().lower()
+    if tab_low in ("context", "ctx"):
+        return (
+            f"[Settings · Context Window]\n"
+            f"  Active Model          : {active_model} ({profile.family})\n"
+            f"  Model Native Context  : {native_ctx:,} tokens\n"
+            f"  Nova-Claw Active Ctx  : {active_ctx:,} tokens (rollover @ {int(config.CONTEXT_ROLLOVER_RATIO * 100)}%)\n"
+            f"  History Window        : last 12 turns + dual-pool memory\n"
+            f"  Change with           : /settings context <tokens>  (e.g. 32768, 65536, 131072, 262144)"
+        )
+    if tab_low in ("memory", "memory_chars", "mem"):
+        return (
+            f"[Settings · Context Memory]\n"
+            f"  Injected Memory Cap   : {mem_cap} chars (placed before User Request)\n"
+            f"  Compaction Max Chars  : {config.MEMORY_COMPACTION_MAX_CHARS:,} chars\n"
+            f"  KV Cache Slots        : {config.KV_CACHE_SLOTS}\n"
+            f"  Change with           : /settings memory_chars <chars>  (e.g. 800, 1200, 2400)"
+        )
+    if tab_low in ("model", "generation", "sampling"):
+        return (
+            f"[Settings · Model & Generation]\n"
+            f"  Active Model          : {active_model}\n"
+            f"  max_tokens            : {max_tok}\n"
+            f"  temperature           : {temp}\n"
+            f"  thinking              : {'on' if thinking else 'off'}\n"
+            f"  auto_tune             : {'on' if config.AUTO_TUNE_ENABLED else 'off'}\n"
+            f"  Change with           : /settings max_tokens <n> | /settings temperature <f> | /settings thinking on|off"
+        )
+    return (
+        f"[Nova-Claw Settings & Options]  (tabs: context | memory | model | skills)\n"
+        f"  model                 : {active_model} ({profile.family})\n"
+        f"  context               : {active_ctx:,} tok  (model native: {native_ctx:,} tok)\n"
+        f"  max_tokens            : {max_tok}\n"
+        f"  temperature           : {temp}\n"
+        f"  memory_chars          : {mem_cap} chars  (background memory cap)\n"
+        f"  thinking              : {'on' if thinking else 'off'}\n"
+        f"  auto_tune             : {'on' if config.AUTO_TUNE_ENABLED else 'off'}\n"
+        f"  Usage: /settings <tab>  or  /settings <key> <value>"
+    )
+
+
+def handle_settings_command(agent, arg: str = "") -> str:
+    parts = (arg or "").strip().split()
+    if not parts:
+        return _format_settings_overview(agent)
+    key = parts[0].lower()
+    if len(parts) == 1:
+        if key == "skills":
+            return format_skills_catalog(agent)
+        return _format_settings_overview(agent, tab=key)
+    val = parts[1].strip()
+    if key in ("context", "ctx", "max_context_tokens"):
+        try:
+            n = max(2048, min(int(val), 262144))
+        except ValueError:
+            return "Error: context must be an integer between 2048 and 262144."
+        config.MAX_CONTEXT_TOKENS = n
+        os.environ["NOVA_MAX_CONTEXT_TOKENS"] = str(n)
+        os.environ["EVR_GGUF_CTX"] = str(min(n, 131072))
+        return f"Updated context window -> {n:,} tokens (active immediately)."
+    if key in ("max_tokens", "tokens"):
+        try:
+            n = max(128, min(int(val), 32768))
+        except ValueError:
+            return "Error: max_tokens must be an integer between 128 and 32768."
+        os.environ["NOVA_EVR_MAX_TOKENS"] = str(n)
+        os.environ["NOVA_AUTO_MAX_TOKENS"] = str(n)
+        return f"Updated max_tokens -> {n}."
+    if key in ("temperature", "temp"):
+        try:
+            t = max(0.0, min(float(val), 2.0))
+        except ValueError:
+            return "Error: temperature must be a number between 0.0 and 2.0."
+        os.environ["NOVA_AUTO_TEMPERATURE"] = str(t)
+        return f"Updated temperature -> {t}."
+    if key in ("memory_chars", "memory", "mem"):
+        try:
+            n = max(200, min(int(val), 8000))
+        except ValueError:
+            return "Error: memory_chars must be an integer between 200 and 8000."
+        config.MEMORY_INJECT_MAX_CHARS = n
+        os.environ["NOVA_MEMORY_INJECT_MAX_CHARS"] = str(n)
+        return f"Updated background memory injection cap -> {n} chars."
+    if key in ("thinking", "enable_thinking"):
+        enabled = val.lower() in ("1", "on", "true", "yes")
+        os.environ["NOVA_ENABLE_THINKING"] = "1" if enabled else "0"
+        return f"Updated thinking mode -> {'on' if enabled else 'off'}."
+    if key in ("auto_tune", "autotune"):
+        enabled = val.lower() in ("1", "on", "true", "yes")
+        config.AUTO_TUNE_ENABLED = enabled
+        os.environ["NOVA_AUTO_TUNE"] = "1" if enabled else "0"
+        return f"Updated auto_tune -> {'on' if enabled else 'off'}."
+    return f"Unknown setting '{key}'. Available keys: context, max_tokens, temperature, memory_chars, thinking, auto_tune."
+
+
+def format_skills_catalog(agent, query: str = "") -> str:
+    defs = agent.registry.list_definitions() if hasattr(agent, "registry") else []
+    q = (query or "").strip().lower()
+    items = []
+    for d in defs:
+        fn = d.get("function", {})
+        name = str(fn.get("name", ""))
+        desc = str(fn.get("description", "")).split(".")[0]
+        if q and q not in name.lower() and q not in desc.lower():
+            continue
+        items.append((name, desc))
+    header = (
+        f"Registered Skills ({len(items)}/{len(defs)} shown) — "
+        f"Hermes + OpenCode + OMP + Obsidian + Dev (on-demand routing: 0 idle context tokens)"
+    )
+    if not items:
+        return f"{header}\n  No skills matched '{query}'."
+    lines = [header]
+    for name, desc in items[:30]:
+        lines.append(f"  • {name:<28} {desc[:68]}")
+    if len(items) > 30:
+        lines.append(f"  ... and {len(items) - 30} more (filter with `/skills <keyword>`)")
+    return "\n".join(lines)
+
 
 def _debug(message: str) -> None:
     if _DEBUG_LOG is None:
@@ -155,15 +342,24 @@ def render_hud_snapshot(
     lease_label = f" | {sup.get('state', '?')}/{sup.get('mode', '?')}" if isinstance(sup, dict) else ""
     telemetry_rows = [
         f"  • UMA RAM    : [{bar}] {metrics['used_ram_mb']:.0f}/{metrics['total_ram_mb']:.0f} MB (Strict Cap: {config.MAX_SAFE_RAM_MB:.0f} MB)",
-        f"  • Model      : {config.DEFAULT_MODEL[:48]} (Family: {profile.family.upper()} | Temp: {profile.temperature})",
+        f"  • Model      : {config.DEFAULT_MODEL[:42]} ({profile.family.upper()} | Ctx: {config.MAX_CONTEXT_TOKENS:,} | Temp: {profile.temperature})",
         f"  • Voice/STT  : Whisper={config.WHISPER_MODEL} ({config.WHISPER_BACKEND}) | TTS={config.TTS_BACKEND} ({config.VOICE_NAME})",
         f"  • Notes Dir  : {str(config.DESKTOP_STORAGE_DIR)[:58]}",
         f"  • Governor   : {active_jobs_count} active job(s){lease_label} | Saved: {tokens_saved} tok | Disk Free: {health['disk_free_gb']} GB",
     ]
 
-    response = last_response or "Ready. Type any task or command below — your keystrokes are buffered across HUD refreshes."
-    # Keep the frame inside the window: header/separators/prompt take 13 rows.
-    max_response = max(1, sz.lines - 13)
+    slash_popup_rows: List[str] = []
+    if input_buffer.startswith("/"):
+        matches = filter_slash_commands(input_buffer)[:7]
+        if matches:
+            slash_popup_rows.append(" [OPTIONS / SLASH COMMANDS] (type to filter · Tab completes · Enter runs)")
+            for cmd_name, cmd_desc in matches:
+                slash_popup_rows.append(f"   {cmd_name:<15} {cmd_desc}")
+
+    response = last_response or "Ready. Type `/` for all options & settings, or enter any task below."
+    # Keep the frame inside the window: header/separators/prompt take 13 rows (+ popup rows when '/' is active).
+    popup_overhead = (len(slash_popup_rows) + 1) if slash_popup_rows else 0
+    max_response = max(1, sz.lines - 13 - popup_overhead)
     response_lines = (response.splitlines() or [""])[-max_response:]
 
     lines = [
@@ -172,12 +368,19 @@ def render_hud_snapshot(
         _border(width, "╠", "╣"),
         *(_row(line, width) for line in telemetry_rows),
         _border(width, "╠", "╣"),
-        _row(" [AGENT RUNNER STREAM] (Commands: /model <name>, /note <text>, /status, /jobs, /clear, /exit)", width, _YELLOW),
+        _row(" [AGENT RUNNER STREAM] (Type `/` for options · /settings · /skills · /model · /exit)", width, _YELLOW),
         *(_row(f"   {line}", width) for line in response_lines),
+    ]
+    if slash_popup_rows:
+        lines.append(_border(width, "╠", "╣"))
+        lines.append(_row(slash_popup_rows[0], width, _YELLOW))
+        for popup_line in slash_popup_rows[1:]:
+            lines.append(_row(popup_line, width))
+    lines.extend([
         _border(width, "╠", "╣"),
         _input_row(input_buffer, len(input_buffer) if cursor is None else max(0, min(cursor, len(input_buffer))), width),
         _border(width, "╚", "╝"),
-    ]
+    ])
     return "\n".join(lines)
 
 
@@ -233,6 +436,8 @@ def apply_key(buffer: List[str], cursor: int, key: str) -> Tuple[List[str], int,
         return buffer, cursor, "exit"
     if key in ("\r", "\n"):
         return buffer, cursor, "submit"
+    if key == "\t":
+        return buffer, cursor, "autocomplete"
     if key == "\x1b[A":
         return buffer, cursor, "history_prev"
     if key == "\x1b[B":
@@ -285,6 +490,22 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
     stripped = cmd.strip()
     if stripped in ("/exit", "/quit"):
         return True, "Exiting HUD."
+    if stripped == "/":
+        return False, format_slash_menu("")
+    if stripped in ("/settings", "/options") or stripped.startswith(("/settings ", "/options ")):
+        arg = stripped.partition(" ")[2].strip()
+        return False, handle_settings_command(agent, arg)
+    if stripped == "/skills" or stripped.startswith("/skills "):
+        arg = stripped.partition(" ")[2].strip()
+        return False, format_skills_catalog(agent, arg)
+    if stripped.startswith("/continue "):
+        task_id = stripped.partition(" ")[2].strip()
+        return False, agent.resume_task(task_id, voice_output=False)
+    if stripped.startswith("/discard-task "):
+        task_id = stripped.partition(" ")[2].strip()
+        from core.job_store import JobStore
+        ok = JobStore().delete_agent_task(task_id)
+        return False, (f"Discarded task {task_id} and its checkpoint." if ok else f"Task {task_id} was not found or is still active.")
     if stripped == "/help":
         return False, (
             "HUD commands:\n"
@@ -637,6 +858,15 @@ def run_hud(assistant=None, once: bool = False, voice: bool = False) -> str:
                             history_idx = None
                             buffer = list(draft_buf)
                         cursor = len(buffer)
+                    continue
+                if action == "autocomplete":
+                    cur_txt = "".join(buffer)
+                    if cur_txt.startswith("/"):
+                        matches = filter_slash_commands(cur_txt)
+                        if matches:
+                            completed = matches[0][0]
+                            buffer = list(completed)
+                            cursor = len(buffer)
                     continue
                 if action != "submit":
                     continue

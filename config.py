@@ -98,6 +98,7 @@ CONTEXT_ROLLOVER_RATIO = float(os.getenv("NOVA_CONTEXT_ROLLOVER_RATIO", "0.80"))
 CONTEXT_ROLLOVER_FRACTION = float(os.getenv("NOVA_CONTEXT_ROLLOVER_FRACTION", "0.40"))
 MEMORY_COMPACTION_INTERVAL_SECONDS = int(os.getenv("NOVA_MEMORY_COMPACTION_INTERVAL", "3420"))  # 5% stricter than 3600
 MEMORY_COMPACTION_MAX_CHARS = int(os.getenv("NOVA_MEMORY_MAX_CHARS", "22800"))      # 5% stricter than 24000
+MEMORY_INJECT_MAX_CHARS = int(os.getenv("NOVA_MEMORY_INJECT_MAX_CHARS", "1200"))
 MAX_AGENT_STEPS = min(950, max(1, int(os.getenv("NOVA_MAX_AGENT_STEPS", "95"))))    # 5% stricter than 100/1000
 MAX_COMMAND_TIMEOUT_SECONDS = 1800
 DEFAULT_COMMAND_TIMEOUT_SECONDS = min(
@@ -129,6 +130,40 @@ def _evr_max_tokens(default: int, *, floor: int = 1, ceiling: Optional[int] = No
 
 
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
+    "EVR-LUNI": {
+        "family": "evr",
+        "variant": "deepseek-v4-pro-qwen3.5-9b-heretic-optiq-4bit",
+        "repo_id": "EVR-LUNI",
+        "omlx_id": "EVR-LUNI",
+        "aliases": ["evr-luni", "evrluni", "luni", "evr-luni:9b"],
+        "backend": "omlx",
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 262144,
+        "kv_slots": 4,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning", "system", "uncensored"],
+        "required_memory_mb": 8400,
+        "description": "EVR-LUNI (DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic OptiQ-4bit MLX, 262K ctx) via evrd.",
+    },
+    "EvrQwenHeretic": {
+        "family": "qwen",
+        "variant": "qwen3.8-27b-uncensored-q4_k_m",
+        "repo_id": "EvrQwenHeretic",
+        "omlx_id": "EvrQwenHeretic",
+        "aliases": ["evrqwenheretic", "evrqwenheritic", "evr-qwen-heretic", "evr-qwen:heretic"],
+        "backend": "omlx",
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 32768,
+        "kv_slots": 4,
+        "enable_thinking": False,
+        "capabilities": ["coding", "tools", "reasoning", "system", "uncensored"],
+        "required_memory_mb": 17200,
+        "description": "EvrQwenHeretic (Qwen 3.8 27B Uncensored Q4_K_M noMTP OpenCode-Safe GGUF, 262K capable / 32K default) via evrd.",
+    },
     "evr-qwen:3.5": {
         "family": "evr",
         "variant": "qwen3.5-9b-8bit",
@@ -345,7 +380,7 @@ def is_evr_model_id(model_name: Optional[str]) -> bool:
     """True when a persisted model id belongs to the EVR Universe namespace."""
     low = str(model_name or "").strip().lower()
     return (
-        low in {"evr-local", "evr-qwen", "evr-qwen:3.5", "evr-qwen:3-coder"}
+        low in {"evr-local", "evr-qwen", "evr-qwen:3.5", "evr-qwen:3-coder", "evrqwenheretic", "evrqwenheritic", "evr-luni", "evrluni"}
         or low.startswith("evr/")
         or low.startswith("evr:")
         or low.startswith("evr-qwen:")
