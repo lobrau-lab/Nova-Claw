@@ -534,9 +534,8 @@ class TelemetryEmitter:
             "attempt_id": int(attempt_id),
             "authorized": bool(authorized),
             "success": bool(success),
+            "verified": None if verified is None else bool(verified),
         }
-        if verified is not None:
-            payload["verified"] = bool(verified)
         self._enqueue_post("/v1/telemetry/outcomes", payload)
         return payload
 

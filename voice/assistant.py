@@ -2249,9 +2249,22 @@ class NovaVoiceAssistant:
                 tools = self.registry.select_definitions(user_text, intent=assessment.intent.value)
             else:
                 tools = self.registry.list_definitions()
+        guidance_suffix = f" Profile guidance: {profile.edit_guidance}"
+        normalized_tools = []
         for definition in tools:
-            if definition["function"]["name"] == "edit_file":
-                definition["function"]["description"] += f" Profile guidance: {profile.edit_guidance}"
+            fn_def = definition.get("function") if isinstance(definition, dict) else None
+            if isinstance(fn_def, dict) and fn_def.get("name") == "edit_file":
+                desc = str(fn_def.get("description", ""))
+                if guidance_suffix not in desc:
+                    definition = {
+                        **definition,
+                        "function": {
+                            **fn_def,
+                            "description": desc + guidance_suffix,
+                        },
+                    }
+            normalized_tools.append(definition)
+        tools = normalized_tools
         final_content = ""
         task_completed = False
         unverified_execution_claim = False
