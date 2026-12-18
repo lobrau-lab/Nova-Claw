@@ -9,7 +9,13 @@ fi
 NOVA_HOME="${DEEPCLAW_HOME:-$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)}"
 PROJECTS_ROOT="$(CDPATH= cd -- "$NOVA_HOME/.." && pwd)"
 EVR_ROOT="${EVR_ROOT:-$PROJECTS_ROOT/evr-universe}"
-EVR_BIN="${EVR_BIN:-$EVR_ROOT/server/server}"
+if [ -z "${EVR_BIN:-}" ]; then
+  if [ -x "$EVR_ROOT/server/evrd" ]; then
+    EVR_BIN="$EVR_ROOT/server/evrd"
+  else
+    EVR_BIN="$EVR_ROOT/server/server"
+  fi
+fi
 PROVIDERS="${EVR_PROVIDERS_FILE:-$EVR_ROOT/providers.json}"
 if [ -n "${EVR_MODEL_PATH:-}" ]; then
   EVR_MODEL="$EVR_MODEL_PATH"
