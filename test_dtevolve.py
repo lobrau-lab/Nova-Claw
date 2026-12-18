@@ -227,6 +227,40 @@ class TestDtEvolve(unittest.TestCase):
             store.rollback(v_before, actor="operator")
             self.assertEqual(traverse(store.load(), {"risk_score": 0.9}).outcome, "ok")
 
+    def test_assistant_slash_commands_tree_evolve_replay_rollback(self):
+        from voice.assistant import NovaVoiceAssistant
+
+        with tempfile.TemporaryDirectory() as tmp:
+            assistant = NovaVoiceAssistant.__new__(NovaVoiceAssistant)
+            assistant.history = []
+            assistant.last_stats = {}
+            assistant.session_logger = None
+            assistant.telemetry_emitter = None
+            assistant.dtevolve_store = TreeStore(tmp)
+            assistant.dtevolve_proposer = lambda _t, _c, _tr: Proposal(
+                rationale="close high_stub",
+                risk="low",
+                reversible=True,
+                nodes=[{"id": "high_act", "kind": "action", "action": {"tool": "log_message", "risk": "low"}}],
+                wires=[{"from": "high_stub", "rewire_to": "high_act"}],
+                target="ops/high_risk",
+            )
+
+            status_out = assistant.process_command("/tree status", voice_output=False)
+            self.assertIn("v2", status_out)
+
+            evolve_out = assistant.process_command('/evolve {"risk_score": 0.9}', voice_output=False)
+            self.assertIn("status=`saved`", evolve_out)
+            self.assertIn("v3", evolve_out)
+
+            replay_out = assistant.process_command("/replay", voice_output=False)
+            self.assertIn("2/2", replay_out)
+            self.assertIn("failed=0", replay_out)
+
+            rb_out = assistant.process_command("/rollback 2", voice_output=False)
+            self.assertIn("Rolled back to `v2`", rb_out)
+            self.assertIn("v4", rb_out)
+
 
 if __name__ == "__main__":
     unittest.main()

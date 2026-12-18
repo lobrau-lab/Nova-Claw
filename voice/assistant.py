@@ -28,6 +28,15 @@ from core.nl_settings_router import NaturalLanguageSettingsRouter
 from core.session_logger import MarkdownSessionLogger
 from core.telemetry_ledger import TelemetryEmitter
 from core.numops_client import EvrNumOpsClient
+from core.dtevolve import (
+    Node as DtNode,
+    Policy as DtPolicy,
+    Tree as DtTree,
+    TreeStore as DtTreeStore,
+    evolve_on_gap as dt_evolve_on_gap,
+    prune_branches as dt_prune_branches,
+    replay as dt_replay,
+)
 from core.umecp_client import UmecpClient
 from core.duel_mode import DuelChallengeManager
 from core.smack_thesaurus import SmackThesaurus
@@ -1080,6 +1089,127 @@ class NovaVoiceAssistant:
             indent=2,
         )
 
+    def _get_dtevolve_store(self) -> DtTreeStore:
+        store = getattr(self, "dtevolve_store", None)
+        if store is None:
+            root = Path(os.environ.get("NOVA_DTEVOLVE_DIR", str(Path.home() / ".deepclaw" / "dtevolve")))
+            store = DtTreeStore(root)
+            self.dtevolve_store = store
+        if not store.versions():
+            seed = DtTree(
+                root="root",
+                nodes={
+                    "root": DtNode(
+                        id="root",
+                        kind="branch",
+                        branches=[{"when": {"field": "risk_score", "op": ">", "value": 0.7}, "goto": "high_stub"}],
+                        default="safe_log",
+                    ),
+                    "high_stub": DtNode(id="high_stub", kind="stub", stub={"reason": "no high-risk policy"}),
+                    "safe_log": DtNode(
+                        id="safe_log",
+                        kind="action",
+                        action={"tool": "log_message", "risk": "low", "reversible": True, "suppression_risk": "none"},
+                    ),
+                },
+            )
+            store.save(seed, reason="initial_seed", actor="system")
+        return store
+
+    def _handle_dtevolve_command(self, stripped_cmd: str) -> str:
+        parts = stripped_cmd.split()
+        head = parts[0].lower()
+        rest = parts[1:]
+        if head == "/evolve":
+            sub, args = "evolve", rest
+        elif head == "/replay":
+            sub, args = "replay", rest
+        elif head == "/rollback":
+            sub, args = "rollback", rest
+        else:
+            sub = rest[0].lower() if rest else "status"
+            args = rest[1:]
+
+        store = self._get_dtevolve_store()
+        tree = store.load()
+
+        if sub in ("status", "info", "list"):
+            versions = store.versions()
+            kinds = {"branch": 0, "action": 0, "stub": 0}
+            for n in tree.nodes.values():
+                kinds[n.kind] = kinds.get(n.kind, 0) + 1
+            return (
+                f"**dtevolve Tree** `v{tree.version}` (versions: `{versions}`, CAS `{tree.bundle_cas()[:12]}`)\n"
+                f"- Nodes: `{len(tree.nodes)}` (branch={kinds['branch']}, action={kinds['action']}, stub={kinds['stub']})\n"
+                f"- Commands: `/tree status`, `/tree diff <a> <b>`, `/replay`, `/rollback <v>`, `/tree prune`, `/evolve <json_ctx>`"
+            )
+
+        if sub == "diff":
+            versions = store.versions()
+            if len(args) >= 2:
+                try:
+                    a, b = int(args[0].lstrip("v")), int(args[1].lstrip("v"))
+                except ValueError:
+                    return "Usage: `/tree diff <vA> <vB>`"
+            elif len(versions) >= 2:
+                a, b = versions[-2], versions[-1]
+            else:
+                return "Need at least 2 saved tree versions to diff."
+            return f"```json\n{json.dumps(store.diff(a, b), indent=2)}\n```"
+
+        if sub == "replay":
+            records = getattr(self, "dtevolve_regressions", None) or [
+                {"context": {"risk_score": 0.2}, "expected_outcome": "ok", "expected_tools": ["log_message"]},
+                {"context": {}, "expected_outcome": "review"},
+            ]
+            rep = dt_replay(tree, records)
+            return f"**dtevolve Replay** (`v{tree.version}`): `{rep['passed']}/{rep['total']}` passed (`failed={rep['failed']}`)."
+
+        if sub == "rollback":
+            versions = store.versions()
+            if args:
+                try:
+                    target_v = int(args[0].lstrip("v"))
+                except ValueError:
+                    return "Usage: `/rollback <version_number>`"
+            elif len(versions) >= 2:
+                target_v = versions[-2]
+            else:
+                return "No prior version available to roll back to."
+            if target_v not in versions:
+                return f"Version `v{target_v}` not found. Available: `{versions}`."
+            rolled = store.rollback(target_v, actor="operator")
+            return f"Rolled back to `v{target_v}` -> saved as `v{rolled.version}` (CAS `{rolled.bundle_cas()[:12]}`)."
+
+        if sub == "prune":
+            res = dt_prune_branches(store, actor="operator")
+            return f"**dtevolve Prune**: status=`{res['status']}`, pruned=`{len(res['pruned'])}`, version=`v{res['version']}`."
+
+        if sub == "evolve":
+            raw_ctx = " ".join(args).strip()
+            if raw_ctx:
+                try:
+                    ctx = json.loads(raw_ctx)
+                except Exception as exc:
+                    return f"Invalid JSON context for `/evolve`: {exc}"
+            else:
+                ctx = {"risk_score": 0.9}
+            proposer = getattr(self, "dtevolve_proposer", None)
+            if proposer is None:
+                return (
+                    f"**dtevolve Evolve**: dry-run gap check on `{json.dumps(ctx)}` "
+                    f"(attach a proposer or pass verified proposal to auto-evolve; "
+                    f"current version `v{tree.version}`)."
+                )
+            records = getattr(self, "dtevolve_regressions", None) or [
+                {"context": {"risk_score": 0.2}, "expected_outcome": "ok", "expected_tools": ["log_message"]},
+                {"context": {}, "expected_outcome": "review"},
+            ]
+            res = dt_evolve_on_gap(store, ctx, proposer, records, DtPolicy())
+            return f"**dtevolve Evolve**: status=`{res['status']}`, version=`v{res['version']}`."
+
+        return "Unknown `/tree` subcommand. Use: `status`, `diff`, `replay`, `rollback`, `prune`, or `evolve`."
+
     def _emit_telemetry(self, event_type: str, operation: str, **kwargs: Any) -> None:
         """Strictly observational event hook; never alters permissions, policy, or execution."""
         try:
@@ -1768,6 +1898,15 @@ class NovaVoiceAssistant:
                 self.history.append({"role": "user", "content": user_text})
                 self.history.append({"role": "assistant", "content": final_content})
                 self.last_stats = {"tokens_saved": 128, "source": "improvement_telemetry"}
+                if voice_output and hasattr(self, "tts"):
+                    self.tts.speak(final_content)
+                return final_content
+
+            if low_cmd in ("/tree", "/evolve", "/replay", "/rollback") or low_cmd.startswith(("/tree ", "/evolve ", "/replay ", "/rollback ")):
+                final_content = self._handle_dtevolve_command(stripped_cmd)
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": final_content})
+                self.last_stats = {"tokens_saved": 128, "source": "dtevolve"}
                 if voice_output and hasattr(self, "tts"):
                     self.tts.speak(final_content)
                 return final_content
