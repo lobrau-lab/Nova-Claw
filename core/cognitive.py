@@ -64,7 +64,13 @@ class ObservationProcessor:
         untrusted: bool = True,
     ) -> Observation:
         text = " ".join(str(raw_content or "").split())
-        is_error = text.startswith("Error:") or "[Status: FAILED" in text or "[Status: TIMEOUT" in text
+        is_error = (
+            text.startswith("Error:")
+            or "[Status: BLOCKED" in text
+            or "[Status: FAILED" in text
+            or "[Status: TIMEOUT" in text
+            or "[Status: CANCELED" in text
+        )
         return Observation(
             obs_id=f"obs-{uuid.uuid4().hex[:8]}",
             source=source,

@@ -12,6 +12,21 @@ from pathlib import Path
 from typing import Dict, Any, Callable, List, Optional
 import config
 
+_FAILED_STATUS_MARKERS = (
+    "[Status: BLOCKED",
+    "[Status: FAILED",
+    "[Status: TIMEOUT",
+    "[Status: CANCELED",
+)
+
+
+def is_tool_result_success(result: Any) -> bool:
+    text = str(result or "").lstrip()
+    if text.startswith("Error:"):
+        return False
+    return not any(marker in text for marker in _FAILED_STATUS_MARKERS)
+
+
 class Skill:
     def __init__(
         self,
@@ -176,7 +191,7 @@ class SkillRegistry:
             res = skill.handler(**args)
             result = str(res)
             event["valid"] = True
-            event["success"] = not result.startswith("Error:")
+            event["success"] = is_tool_result_success(result)
             return self._finish_tool_event(event, result, started, observer)
         except Exception as e:
             result = f"Error executing tool '{name}': {e}"

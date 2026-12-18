@@ -44,7 +44,7 @@ from core.approval import ApprovalGate
 from memory.db import MemoryStore
 from memory.manager import MemoryManager
 from control.macos_bridge import ComputerController
-from skills.registry import SkillRegistry, Skill
+from skills.registry import SkillRegistry, Skill, is_tool_result_success
 from skills.author import SkillAuthor
 from skills.omp_hermes_suite import register_omp_hermes_skills
 from skills.local_dev_suite import register_local_dev_skills
@@ -1087,8 +1087,12 @@ class NovaVoiceAssistant:
             if is_path_in_approved_workspace(cwd):
                 effective_workdir = str(cwd)
             else:
-                roots = getattr(config, "WORKSPACE_ROOTS", None) or []
-                effective_workdir = str(roots[0]) if roots else str(Path(__file__).resolve().parent.parent)
+                roots = [Path(r).expanduser() for r in (getattr(config, "WORKSPACE_ROOTS", None) or [])]
+                existing_root = next((r for r in roots if r.is_dir()), None)
+                if existing_root is not None:
+                    effective_workdir = str(existing_root)
+                else:
+                    effective_workdir = str(Path(__file__).resolve().parent.parent)
         target_dir = effective_workdir
         denied = self._check_perm("shell_exec", path=target_dir)
         if denied:
@@ -2355,7 +2359,7 @@ class NovaVoiceAssistant:
                     tool_name=fn_name,
                     tool_args=json.dumps(fn_args),
                     tool_result=str(tool_res)[:config.MAX_TRACE_RESULT_CHARS],
-                    success=not str(tool_res).startswith("Error:")
+                    success=is_tool_result_success(tool_res),
                 )
                 messages.append({
                     "role": "tool",
@@ -2578,6 +2582,21 @@ class NovaVoiceAssistant:
         )
         return [messages[0], user_message] + [message for tool_round in rounds[-keep_rounds:] for message in tool_round]
 
+    @staticmethod
+    def _strip_markdown_fences(text: str) -> str:
+        """Strip accidental outer ```markdown / ``` code-fence wrappers (including nested ones)."""
+        cleaned = (text or "").strip()
+        while True:
+            match = re.fullmatch(
+                r"```(?:markdown|md)?\s*\n(.*?)\n?```",
+                cleaned,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            if not match:
+                break
+            cleaned = match.group(1).strip()
+        return cleaned
+
     def _summarize_memory(self, source: str) -> str:
         response = self.residency.chat(
             messages=[
@@ -2587,7 +2606,7 @@ class NovaVoiceAssistant:
                         "Compact long-term memory for the user's AI co-pilot. "
                         "Keep durable preferences, project facts, decisions, unresolved work, and useful procedures. "
                         "Remove repetition, stale transient chatter, secrets, and unsupported claims. "
-                        "Return concise Markdown only."
+                        "Return raw Markdown only (do NOT wrap the output in triple-backtick code fences)."
                     ),
                 },
                 {"role": "user", "content": source},
@@ -2596,4 +2615,4 @@ class NovaVoiceAssistant:
             max_tokens=768,
             temperature=0.2,
         )
-        return response.get("message", {}).get("content", "")
+        return self._strip_markdown_fences(response.get("message", {}).get("content", ""))
