@@ -24,7 +24,7 @@ elif [ -f "$PROJECTS_ROOT/models/evr-v3/evr-v3-200m-code/evr-v3-200m-code.evrbin
 else
   EVR_MODEL="$PROJECTS_ROOT/models/evr-v2/evr-model-b-code.evrbin"
 fi
-DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-local}"
+DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-qwen:3-coder}"
 BUDGET_MB="${EVR_RESIDENCY_BUDGET_MB:-24576}"
 ADDR="${EVR_ADDR:-}"
 HOST=""
