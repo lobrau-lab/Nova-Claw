@@ -7,9 +7,11 @@ from fractions import Fraction
 from skills.math_composer import MusicalProject, Pitch, SCALES, UMRNote, bjorklund, is_in_scale
 from skills.music_intelligence import (
     IntentConflictError,
+    LyricVector,
     Region,
     TransformOp,
     UMREditor,
+    analyze_lyrics,
     compile_musical_intent,
     fuse_harmony,
     fuse_motifs,
@@ -108,6 +110,41 @@ class TestMusicIntelligenceStage3(unittest.TestCase):
         # Deterministic replay reproduces exact updated hash
         replayed = UMREditor.replay(orig, [plan])
         self.assertEqual(replayed.canonical_hash(), updated.canonical_hash())
+
+    def test_lyric_vector_6d_no_composite_and_pareto(self):
+        lines = [
+            "Neon rain on rusted wire in the night",
+            "Cold static echoes under silver light",
+            "Shadows climb the iron bridge of stone",
+            "Thunder breaks the silence all alone",
+        ]
+        v1 = analyze_lyrics(lines, theme_keywords=["neon", "rain", "iron", "thunder"])
+        v2 = analyze_lyrics(lines, theme_keywords=["neon", "rain", "iron", "thunder"])
+        self.assertEqual(v1, v2)
+        self.assertEqual(len(v1.as_vector()), 6)
+        self.assertGreater(v1.rhyme, 0.5)
+        self.assertGreater(v1.imagery, 0.5)
+        self.assertEqual(v1.concept, 0.75)  # 3 of 4 lines match explicit theme_keywords
+        d = v1.to_dict()
+        self.assertEqual(d["dimensions"], ["R", "F", "I", "N", "C", "O"])
+        self.assertNotIn("score", d)
+        self.assertNotIn("composite", d)
+
+        # Pareto dominance vs. non-comparable vectors
+        hi = LyricVector(0.9, 0.8, 0.7, 0.8, 0.9, 0.85)
+        lo = LyricVector(0.8, 0.8, 0.7, 0.7, 0.8, 0.80)
+        mixed = LyricVector(0.95, 0.5, 0.7, 0.8, 0.9, 0.85)
+        self.assertTrue(hi.dominates(lo))
+        self.assertFalse(lo.dominates(hi))
+        self.assertFalse(hi.dominates(mixed))
+        self.assertFalse(mixed.dominates(hi))
+        self.assertEqual(hi.delta(lo)["rhyme"], 0.1)
+
+        # Bounds enforcement
+        with self.assertRaises(ValueError):
+            LyricVector(1.2, 0.5, 0.5, 0.5, 0.5, 0.5)
+        with self.assertRaises(ValueError):
+            LyricVector(float("nan"), 0.5, 0.5, 0.5, 0.5, 0.5)
 
 
 if __name__ == "__main__":

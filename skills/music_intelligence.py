@@ -590,3 +590,215 @@ class UMREditor:
         for p in plans:
             ed.apply_plan(p)
         return ed.current
+
+
+# ---------------------------------------------------------------------------
+# 6. Multidimensional Lyric / Creative Vector: L = [R, F, I, N, C, O]^T
+# ---------------------------------------------------------------------------
+# Explicitly preserves all 6 orthogonal dimensions (Rhyme, Flow, Imagery,
+# Narrative, Concept, Originality) with NO single scalar composite score.
+
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
+    "in", "into", "is", "it", "of", "on", "or", "so", "that", "the", "this",
+    "to", "up", "was", "we", "with", "you", "your", "i", "me", "my",
+})
+
+_SENSORY_ANCHORS = frozenset({
+    "ash", "black", "blood", "blue", "bright", "burn", "cold", "crimson",
+    "dark", "dust", "echo", "ember", "fire", "flame", "frost", "glass",
+    "glow", "gold", "haze", "heat", "ice", "iron", "light", "mist", "moon",
+    "neon", "night", "pulse", "rain", "red", "rust", "salt", "shadow",
+    "silver", "smoke", "snow", "spark", "static", "steel", "stone", "storm",
+    "sun", "thunder", "velvet", "warm", "water", "white", "wind", "wire",
+})
+
+_VOWEL_GROUP_RE = re.compile(r"[aeiouy]+", re.IGNORECASE)
+_WORD_RE = re.compile(r"[a-zA-Z']+")
+
+
+def _estimate_syllables(word: str) -> int:
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if not w:
+        return 0
+    if len(w) <= 3:
+        return 1
+    if w.endswith("e") and not w.endswith(("le", "ye")):
+        w = w[:-1]
+    groups = _VOWEL_GROUP_RE.findall(w)
+    return max(1, len(groups))
+
+
+def _rhyme_tail(word: str) -> str:
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if len(w) <= 2:
+        return w
+    # Suffix from the last vowel cluster onward (deterministic surface rhyme key).
+    matches = list(_VOWEL_GROUP_RE.finditer(w))
+    if not matches:
+        return w[-2:]
+    return w[matches[-1].start():]
+
+
+@dataclass(frozen=True)
+class LyricVector:
+    """Six-dimensional lyric vector L = [R, F, I, N, C, O]^T (all values in [0, 1]).
+
+    Intentionally omits any scalar composite score; compare vectors via
+    per-dimension `delta()` or strict Pareto `dominates()`.
+    """
+    rhyme: float
+    flow: float
+    imagery: float
+    narrative: float
+    concept: float
+    originality: float
+    provenance: str = "evaluated"  # "evaluated" | "heuristic_surface"
+
+    def __post_init__(self) -> None:
+        for name in ("rhyme", "flow", "imagery", "narrative", "concept", "originality"):
+            val = getattr(self, name)
+            if not isinstance(val, (int, float)) or math.isnan(val) or math.isinf(val):
+                raise ValueError(f"LyricVector.{name} must be finite, got {val!r}")
+            if not (0.0 <= float(val) <= 1.0):
+                raise ValueError(f"LyricVector.{name} must be in [0, 1], got {val!r}")
+
+    def as_vector(self) -> Tuple[float, float, float, float, float, float]:
+        return (
+            round(float(self.rhyme), 4),
+            round(float(self.flow), 4),
+            round(float(self.imagery), 4),
+            round(float(self.narrative), 4),
+            round(float(self.concept), 4),
+            round(float(self.originality), 4),
+        )
+
+    def dominates(self, other: "LyricVector") -> bool:
+        """True iff self >= other on all 6 axes and strictly > on at least one."""
+        a = self.as_vector()
+        b = other.as_vector()
+        return all(x >= y for x, y in zip(a, b)) and any(x > y for x, y in zip(a, b))
+
+    def delta(self, other: "LyricVector") -> Dict[str, float]:
+        """Per-dimension difference self - other across [R, F, I, N, C, O]."""
+        return {
+            "rhyme": round(self.rhyme - other.rhyme, 4),
+            "flow": round(self.flow - other.flow, 4),
+            "imagery": round(self.imagery - other.imagery, 4),
+            "narrative": round(self.narrative - other.narrative, 4),
+            "concept": round(self.concept - other.concept, 4),
+            "originality": round(self.originality - other.originality, 4),
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "dimensions": ["R", "F", "I", "N", "C", "O"],
+            "vector": list(self.as_vector()),
+            "rhyme": round(float(self.rhyme), 4),
+            "flow": round(float(self.flow), 4),
+            "imagery": round(float(self.imagery), 4),
+            "narrative": round(float(self.narrative), 4),
+            "concept": round(float(self.concept), 4),
+            "originality": round(float(self.originality), 4),
+            "provenance": self.provenance,
+        }
+
+
+def analyze_lyrics(
+    lines: Sequence[str],
+    *,
+    theme_keywords: Sequence[str] = (),
+) -> LyricVector:
+    """Deterministically compute surface LyricVector L = [R, F, I, N, C, O]^T."""
+    cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
+    if not cleaned:
+        raise ValueError("lines must contain at least one non-empty lyric line")
+
+    line_words: List[List[str]] = []
+    end_tails: List[str] = []
+    syllable_counts: List[int] = []
+    all_content: List[str] = []
+
+    for ln in cleaned:
+        words = [w.lower().strip("'") for w in _WORD_RE.findall(ln) if w.strip("'")]
+        if not words:
+            continue
+        line_words.append(words)
+        end_tails.append(_rhyme_tail(words[-1]))
+        syllable_counts.append(sum(_estimate_syllables(w) for w in words))
+        all_content.extend(w for w in words if w not in _STOPWORDS and len(w) > 2)
+
+    if not line_words:
+        raise ValueError("lines must contain at least one word")
+
+    n_lines = len(line_words)
+
+    # R (Rhyme): fraction of lines whose end-rhyme tail matches another line within window 4
+    rhyme_hits = 0
+    for i in range(n_lines):
+        lo = max(0, i - 3)
+        hi = min(n_lines, i + 4)
+        if any(j != i and end_tails[j] == end_tails[i] and line_words[j][-1] != line_words[i][-1] for j in range(lo, hi)):
+            rhyme_hits += 1
+    rhyme = rhyme_hits / n_lines if n_lines > 1 else 0.0
+
+    # F (Flow): cadence regularity from syllable-count coefficient of variation
+    if n_lines > 1:
+        mean_syl = sum(syllable_counts) / n_lines
+        if mean_syl > 0:
+            var = sum((c - mean_syl) ** 2 for c in syllable_counts) / n_lines
+            cv = math.sqrt(var) / mean_syl
+            flow = max(0.0, min(1.0, 1.0 - cv))
+        else:
+            flow = 0.0
+    else:
+        flow = 1.0 if 4 <= syllable_counts[0] <= 14 else 0.5
+
+    # I (Imagery): sensory/concrete anchor density across content words (saturated at 35%)
+    if all_content:
+        sensory_hits = sum(1 for w in all_content if w in _SENSORY_ANCHORS)
+        imagery = min(1.0, (sensory_hits / len(all_content)) / 0.35)
+    else:
+        imagery = 0.0
+
+    # N (Narrative): progression across non-identical lines (new content introduced per step)
+    if n_lines > 1:
+        seen_vocab: set[str] = set()
+        prog_scores: List[float] = []
+        for words in line_words:
+            cw = {w for w in words if w not in _STOPWORDS and len(w) > 2}
+            if not cw:
+                prog_scores.append(0.0)
+                continue
+            novel = len(cw - seen_vocab) / len(cw)
+            seen_vocab.update(cw)
+            prog_scores.append(novel)
+        narrative = sum(prog_scores) / len(prog_scores)
+    else:
+        narrative = 0.5
+
+    # C (Concept): alignment with explicit theme_keywords when supplied, else thematic concentration
+    theme_set = {k.lower().strip() for k in theme_keywords if k and k.strip()}
+    if theme_set and all_content:
+        matched_lines = sum(1 for words in line_words if any(w in theme_set for w in words))
+        concept = min(1.0, matched_lines / n_lines)
+    elif all_content:
+        unique_lines = len(set(cleaned)) / n_lines
+        concept = min(1.0, 0.5 * unique_lines + 0.5 * (1.0 - abs(0.5 - imagery)))
+    else:
+        concept = 0.0
+
+    # O (Originality): lexical diversity (type-token ratio) weighted by unique-line ratio
+    unique_line_ratio = len(set(ln.lower() for ln in cleaned)) / n_lines
+    ttr = (len(set(all_content)) / len(all_content)) if all_content else 0.0
+    originality = max(0.0, min(1.0, ttr * unique_line_ratio))
+
+    return LyricVector(
+        rhyme=round(rhyme, 4),
+        flow=round(flow, 4),
+        imagery=round(imagery, 4),
+        narrative=round(narrative, 4),
+        concept=round(concept, 4),
+        originality=round(originality, 4),
+        provenance="heuristic_surface",
+    )
