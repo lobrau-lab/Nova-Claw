@@ -19,8 +19,10 @@ Invariants (per UAI_SPEC.md):
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -424,3 +426,197 @@ def replay(tree: Tree, records: List[Dict[str, Any]]) -> Dict[str, Any]:
             passed += 1
         results.append({"index": i, "ok": ok, "outcome": tr.outcome, "tools": actual_tools})
     return {"total": len(records), "passed": passed, "failed": len(records) - passed, "results": results}
+
+
+# ---------------------------------------------------------------------------
+# CECI Evolutionary Loop: Outcome Scoring, Gap Evolution, & Wilson Pruning
+# ---------------------------------------------------------------------------
+
+def wilson_lower_bound(accepts: int, total: int, z: float = 1.96) -> Optional[float]:
+    """Wilson score lower bound (z=1.96). Returns None when total <= 0 (never fabricates 0)."""
+    if total <= 0:
+        return None
+    p = max(0.0, min(1.0, accepts / total))
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = p + z2 / (2.0 * total)
+    margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+    return round(max(0.0, (center - margin) / denom), 6)
+
+
+def record_outcome(
+    tree: Tree,
+    trace: Trace,
+    verified_outcome: Optional[bool],
+    *,
+    z: float = 1.96,
+) -> Dict[str, Any]:
+    """Update node accepts/overrides along trace.path from evrd's 3-valued verified_outcome.
+
+    Honors null != failure: verified_outcome=None leaves accepts and overrides untouched.
+    """
+    updated: List[Dict[str, Any]] = []
+    seen = set()
+    for step in trace.path:
+        nid = step.get("node_id")
+        if not nid or nid in seen or nid not in tree.nodes:
+            continue
+        seen.add(nid)
+        node = tree.nodes[nid]
+        accepts = int(node.stats.get("accepts", 0))
+        overrides = int(node.stats.get("overrides", 0))
+        if verified_outcome is True:
+            accepts += 1
+            node.stats["accepts"] = accepts
+        elif verified_outcome is False:
+            overrides += 1
+            node.stats["overrides"] = overrides
+        lo = wilson_lower_bound(accepts, accepts + overrides, z=z)
+        node.stats["wilson_lo"] = lo
+        updated.append(
+            {
+                "node_id": nid,
+                "accepts": accepts,
+                "overrides": overrides,
+                "wilson_lo": lo,
+            }
+        )
+    return {
+        "verified_outcome": verified_outcome,
+        "skipped": verified_outcome is None,
+        "updated_nodes": updated,
+    }
+
+
+def evolve_on_gap(
+    store: TreeStore,
+    context: Dict[str, Any],
+    proposer_fn: Callable[[Tree, Dict[str, Any], Trace], Optional[Proposal]],
+    regression_records: List[Dict[str, Any]],
+    policy: Optional[Policy] = None,
+    *,
+    actor: str = "ceci",
+) -> Dict[str, Any]:
+    """Turn a traverse() gap/stub into a policy-gated, shadow-replayed tree evolution.
+
+    Only saves to TreeStore if policy.gate() returns 'auto_approve' AND shadow replay()
+    has failed == 0. High-risk / irreversible / high-suppression proposals park for
+    operator approval; any replay failure auto-rejects without mutating the store.
+    """
+    tree = store.load()
+    trace = traverse(copy.deepcopy(tree), context)
+    if trace.outcome != "gap":
+        return {"status": "no_gap", "trace": trace, "version": tree.version}
+
+    proposal = proposer_fn(copy.deepcopy(tree), context, trace)
+    if proposal is None:
+        return {"status": "no_proposal", "trace": trace, "version": tree.version}
+
+    pol = policy or Policy()
+    decision = pol.gate(proposal)
+    if decision == "reject":
+        return {
+            "status": "rejected_by_policy",
+            "gate": decision,
+            "proposal": proposal,
+            "version": tree.version,
+        }
+
+    try:
+        candidate = apply_proposal(copy.deepcopy(tree), proposal)
+    except Exception as exc:
+        return {
+            "status": "invalid_proposal",
+            "gate": decision,
+            "error": str(exc),
+            "proposal": proposal,
+            "version": tree.version,
+        }
+
+    rep = replay(copy.deepcopy(candidate), regression_records)
+    if rep["failed"] > 0:
+        return {
+            "status": "rejected_by_replay",
+            "gate": decision,
+            "replay": rep,
+            "proposal": proposal,
+            "version": tree.version,
+        }
+
+    if decision != "auto_approve":
+        return {
+            "status": "pending_approval",
+            "gate": decision,
+            "replay": rep,
+            "proposal": proposal,
+            "version": tree.version,
+        }
+
+    saved = store.save(candidate, reason=f"evolve_on_gap: {proposal.rationale}", actor=actor)
+    return {
+        "status": "saved",
+        "gate": decision,
+        "replay": rep,
+        "proposal": proposal,
+        "version": saved.version,
+        "bundle_cas": saved.bundle_cas(),
+    }
+
+
+def prune_branches(
+    store: TreeStore,
+    min_samples: int = 5,
+    min_wilson_lo: float = 0.50,
+    *,
+    z: float = 1.96,
+    prune_zero_hit: bool = False,
+    actor: str = "ceci",
+) -> Dict[str, Any]:
+    """Demote drifting (or optionally zero-hit) non-root nodes back into stubs.
+
+    Saves a versioned snapshot when any node is demoted so operators can rollback()
+    in a single call.
+    """
+    tree = store.load()
+    candidate = copy.deepcopy(tree)
+    pruned: List[Dict[str, Any]] = []
+
+    for nid, node in list(candidate.nodes.items()):
+        if nid == candidate.root or node.kind == "stub":
+            continue
+        hits = int(node.stats.get("hits", 0))
+        accepts = int(node.stats.get("accepts", 0))
+        overrides = int(node.stats.get("overrides", 0))
+        total = accepts + overrides
+        lo = wilson_lower_bound(accepts, total, z=z)
+
+        reason: Optional[str] = None
+        if total >= min_samples and lo is not None and lo < min_wilson_lo:
+            reason = f"wilson_lo {lo:.4f} < {min_wilson_lo:.2f} (accepts={accepts}, overrides={overrides})"
+        elif prune_zero_hit and node.kind == "action" and hits == 0 and total == 0:
+            reason = "zero_hit_pruned"
+
+        if reason is not None:
+            prev_kind = node.kind
+            node.kind = "stub"
+            node.action = None
+            node.branches = None
+            node.default = None
+            node.stub = {
+                "reason": reason,
+                "demoted_from": prev_kind,
+                "prev_wilson_lo": lo,
+                "prev_samples": total,
+            }
+            pruned.append({"node_id": nid, "prev_kind": prev_kind, "wilson_lo": lo, "samples": total, "reason": reason})
+
+    if not pruned:
+        return {"status": "unchanged", "pruned": [], "version": tree.version}
+
+    saved = store.save(candidate, reason=f"prune_branches: demoted {len(pruned)} node(s)", actor=actor)
+    return {
+        "status": "pruned",
+        "pruned": pruned,
+        "version": saved.version,
+        "bundle_cas": saved.bundle_cas(),
+    }

@@ -11,8 +11,12 @@ from core.dtevolve import (
     Tree,
     TreeStore,
     apply_proposal,
+    evolve_on_gap,
+    prune_branches,
+    record_outcome,
     replay,
     traverse,
+    wilson_lower_bound,
 )
 
 
@@ -100,6 +104,128 @@ class TestDtEvolve(unittest.TestCase):
             rolled = store.rollback(2, actor="operator")
             self.assertEqual(rolled.version, 4)
             self.assertEqual(traverse(store.load(), {"risk_score": 0.9}).outcome, "gap")
+
+    def test_record_outcome_honors_null_not_failure_and_updates_wilson_lo(self):
+        tree = self._seed_tree()
+        tr = traverse(tree, {"risk_score": 0.2})
+        self.assertEqual(tr.outcome, "ok")
+
+        # None must leave accepts and overrides untouched and wilson_lo as None
+        res_null = record_outcome(tree, tr, None)
+        self.assertTrue(res_null["skipped"])
+        self.assertEqual(tree.nodes["safe_log"].stats["accepts"], 0)
+        self.assertEqual(tree.nodes["safe_log"].stats["overrides"], 0)
+        self.assertIsNone(tree.nodes["safe_log"].stats["wilson_lo"])
+
+        # True increments accepts; False increments overrides
+        for _ in range(8):
+            record_outcome(tree, tr, True)
+        for _ in range(2):
+            record_outcome(tree, tr, False)
+
+        st = tree.nodes["safe_log"].stats
+        self.assertEqual(st["accepts"], 8)
+        self.assertEqual(st["overrides"], 2)
+        self.assertAlmostEqual(st["wilson_lo"], wilson_lower_bound(8, 10, z=1.96), places=6)
+        self.assertGreater(st["wilson_lo"], 0.48)
+        self.assertLess(st["wilson_lo"], 0.50)
+
+    def test_evolve_on_gap_gates_on_policy_and_mandatory_shadow_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TreeStore(tmp)
+            seeded = store.save(self._seed_tree(), reason="seed", actor="human")
+            pol = Policy(auto_approve_risk="low", allowed_tools={"log_message"})
+            regressions = [
+                {"context": {"risk_score": 0.2}, "expected_outcome": "ok", "expected_tools": ["log_message"]},
+                {"context": {}, "expected_outcome": "review"},
+            ]
+
+            # 1. Non-gap context does not invoke proposer
+            called = {"n": 0}
+            def _should_not_run(_t, _c, _tr):
+                called["n"] += 1
+                return None
+            r_no_gap = evolve_on_gap(store, {"risk_score": 0.2}, _should_not_run, regressions, pol)
+            self.assertEqual(r_no_gap["status"], "no_gap")
+            self.assertEqual(called["n"], 0)
+
+            # 2. Proposal that breaks a regression record is auto-rejected before store.save()
+            def _bad_replay_proposer(_t, _c, _tr):
+                return Proposal(
+                    rationale="accidentally break safe_log",
+                    risk="low",
+                    reversible=True,
+                    nodes=[
+                        {"id": "high_act", "kind": "action", "action": {"tool": "log_message", "risk": "low"}},
+                        {"id": "safe_log", "kind": "stub", "stub": {"reason": "oops"}},
+                    ],
+                    wires=[{"from": "high_stub", "rewire_to": "high_act"}],
+                    target="ops/high_risk",
+                )
+            r_fail = evolve_on_gap(store, {"risk_score": 0.9}, _bad_replay_proposer, regressions, pol)
+            self.assertEqual(r_fail["status"], "rejected_by_replay")
+            self.assertGreater(r_fail["replay"]["failed"], 0)
+            self.assertEqual(store.load().version, seeded.version)
+
+            # 3. High-risk proposal passes replay but parks for operator approval (no save)
+            def _high_risk_proposer(_t, _c, _tr):
+                return Proposal(
+                    rationale="high risk branch",
+                    risk="high",
+                    reversible=True,
+                    nodes=[{"id": "high_act", "kind": "action", "action": {"tool": "log_message", "risk": "high"}}],
+                    wires=[{"from": "high_stub", "rewire_to": "high_act"}],
+                    target="ops/high_risk",
+                )
+            r_park = evolve_on_gap(store, {"risk_score": 0.9}, _high_risk_proposer, regressions, pol)
+            self.assertEqual(r_park["status"], "pending_approval")
+            self.assertEqual(store.load().version, seeded.version)
+
+            # 4. Low-risk reversible proposal passing replay auto-saves new version
+            def _good_proposer(_t, _c, _tr):
+                return Proposal(
+                    rationale="safe high-risk logger",
+                    risk="low",
+                    reversible=True,
+                    nodes=[{"id": "high_act", "kind": "action", "action": {"tool": "log_message", "risk": "low"}}],
+                    wires=[{"from": "high_stub", "rewire_to": "high_act"}],
+                    target="ops/high_risk",
+                )
+            r_ok = evolve_on_gap(store, {"risk_score": 0.9}, _good_proposer, regressions, pol)
+            self.assertEqual(r_ok["status"], "saved")
+            self.assertEqual(r_ok["replay"]["failed"], 0)
+            self.assertEqual(store.load().version, seeded.version + 1)
+            self.assertEqual(traverse(store.load(), {"risk_score": 0.9}).outcome, "ok")
+
+    def test_prune_branches_demotes_drifting_node_and_supports_one_call_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TreeStore(tmp)
+            tree = self._seed_tree()
+            # Replace high_stub with an active node that drifts badly (1 accept, 5 overrides -> wilson_lo ~ 0.03)
+            tree.nodes["high_stub"] = Node(
+                id="high_stub",
+                kind="action",
+                action={"tool": "log_message", "risk": "low", "reversible": True, "suppression_risk": "none"},
+                stats={"hits": 6, "accepts": 1, "overrides": 5},
+            )
+            # Keep safe_log healthy (10 accepts, 0 overrides -> wilson_lo ~ 0.72)
+            tree.nodes["safe_log"].stats = {"hits": 10, "accepts": 10, "overrides": 0}
+            v_before = store.save(tree, reason="seed_active", actor="human").version
+
+            pr = prune_branches(store, min_samples=5, min_wilson_lo=0.50)
+            self.assertEqual(pr["status"], "pruned")
+            self.assertEqual([p["node_id"] for p in pr["pruned"]], ["high_stub"])
+            self.assertEqual(pr["version"], v_before + 1)
+
+            after = store.load()
+            self.assertEqual(after.nodes["high_stub"].kind, "stub")
+            self.assertEqual(after.nodes["safe_log"].kind, "action")
+            self.assertEqual(traverse(after, {"risk_score": 0.9}).outcome, "gap")
+            self.assertEqual(traverse(after, {"risk_score": 0.2}).outcome, "ok")
+
+            # One-call rollback restores the demoted branch cleanly
+            store.rollback(v_before, actor="operator")
+            self.assertEqual(traverse(store.load(), {"risk_score": 0.9}).outcome, "ok")
 
 
 if __name__ == "__main__":
