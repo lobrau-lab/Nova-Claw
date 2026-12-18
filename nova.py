@@ -283,7 +283,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
         _clear_session()
     try:
         import readline
-        _slash_names = [c for c, _ in SLASH_COMMANDS]
+        _slash_names = [c for c, _ in SLASH_COMMANDS] + ["/hud-dock", "/telemetry"]
         def _slash_completer(text: str, state: int) -> Optional[str]:
             if not text.startswith("/"):
                 return None
@@ -294,58 +294,67 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
         readline.parse_and_bind("tab: complete")
     except Exception:
         pass
-    from core.numops_client import EvrNumOpsClient
+    from core.numops_client import EvrNumOpsClient, FloatingHudOverlay
+    active_model = getattr(assistant.residency, "model_name", config.DEFAULT_MODEL)
     _numops = EvrNumOpsClient(timeout=1.5)
-    _snap_res = _numops.fetch_snapshot()
-    _evr_line = EvrNumOpsClient.format_hud_line(_snap_res).strip()
-    print("\033[1;35m╭────────────────────────────────────────────────────────────────────────╮\033[0m")
-    print("\033[1;35m│\033[0m  \033[1;37m✦ 🐺 NOVA-CLAW · Interactive Agent REPL (Apple M5 MLX + ANE)\033[0m          \033[1;35m│\033[0m")
-    print("\033[1;35m│\033[0m  `/` options · /monitor · /hud · /settings · /skills · /model · /exit  \033[1;35m│\033[0m")
-    print("\033[1;35m│\033[0m  Multiline paste protected · Full EVR-NO live telemetry active         \033[1;35m│\033[0m")
-    print("\033[1;35m╰────────────────────────────────────────────────────────────────────────╯\033[0m")
-    print(f"\033[36m{_evr_line}\033[0m")
+    _floating_hud = FloatingHudOverlay(model_name=active_model, base_url=_numops.base_url)
+    _floating_hud.start()
+    print("\033[38;5;141m╭════════════════════════════════════════════════════════════════════════╮\033[0m")
+    print("\033[38;5;141m│\033[0m  \033[1;38;5;213m◈ NOVA-CLAW\033[0m \033[38;5;87m· Cyber-Obsidian Agent REPL (Apple M5 MLX + ANE)\033[0m        \033[38;5;141m│\033[0m")
+    print("\033[38;5;141m│\033[0m  \033[38;5;250m/monitor · /hud · /hud-dock · /model · /skills · /settings · /exit\033[0m  \033[38;5;141m│\033[0m")
+    print("\033[38;5;141m│\033[0m  \033[38;5;48m● Auto-connecting live EVR-NO SSE stream pinned above & right\033[0m       \033[38;5;141m│\033[0m")
+    print("\033[38;5;141m╰════════════════════════════════════════════════════════════════════════╯\033[0m")
     if restored:
-        print(f"\033[90m[Resumed persistent session: {restored} prior messages · use /new to start fresh]\033[0m")
-    while True:
-        try:
-            line = _read_repl_prompt()
-        except (EOFError, KeyboardInterrupt):
-            print("\nExiting REPL.")
-            break
-        if not line:
-            continue
-        if line in ("/exit", "/quit"):
-            break
-        if line == "/hud":
-            run_hud(assistant=assistant, once=False, voice=voice)
-            continue
-        if line in ("/monitor", "/numops") or line.startswith(("/monitor ", "/numops ")):
-            parts = line.split()
-            win = parts[1] if len(parts) > 1 else "all"
-            print(EvrNumOpsClient.format_monitor_panel(_numops.fetch_snapshot(window=win)))
-            continue
-        if line == "/status":
-            cmd_status()
-            print(EvrNumOpsClient.format_monitor_panel(_numops.fetch_snapshot()))
-            continue
-        if line == "/jobs":
-            cmd_jobs()
-            continue
-        if line.startswith("/"):
-            should_exit, handled_resp = handle_hud_command(assistant, line)
-            if should_exit:
+        print(f"\033[38;5;244m[Resumed persistent session: {restored} prior messages · use /new to start fresh]\033[0m")
+    try:
+        while True:
+            try:
+                line = _read_repl_prompt("\n\033[1;38;5;213m◈ claw\033[38;5;87m›\033[0m ")
+            except (EOFError, KeyboardInterrupt):
+                print("\nExiting REPL.")
                 break
-            if handled_resp is not None:
-                print(handled_resp)
+            if not line:
                 continue
-        ans = assistant.process_command(line, voice_output=voice)
-        _save_session(assistant)
-        st = assistant.last_stats
-        if st.get("tokens_per_sec"):
-            print(f"  \033[90m[{st.get('eval_count', 0)} tok · {st['tokens_per_sec']} tok/s · {st.get('duration_sec', 0)}s]\033[0m")
-        elif st.get("tokens_saved"):
-            print(f"  \033[90m[Zero-Token Router · Saved ~{st['tokens_saved']} tok]\033[0m")
-        print(f"\033[1;32mNova:\033[0m {ans}")
+            if line in ("/exit", "/quit"):
+                break
+            if line in ("/hud-dock", "/telemetry"):
+                state = _floating_hud.toggle()
+                print(f"  \033[38;5;87m[Floating EVR-NO HUD {'ENABLED' if state else 'HIDDEN'}]\033[0m")
+                continue
+            if line == "/hud":
+                _floating_hud.stop(keep_stream=True)
+                run_hud(assistant=assistant, once=False, voice=voice)
+                _floating_hud.start()
+                continue
+            if line in ("/monitor", "/numops") or line.startswith(("/monitor ", "/numops ")):
+                parts = line.split()
+                win = parts[1] if len(parts) > 1 else "all"
+                print(EvrNumOpsClient.format_monitor_panel(_numops.fetch_snapshot(window=win)))
+                continue
+            if line == "/status":
+                cmd_status()
+                print(EvrNumOpsClient.format_monitor_panel(_numops.fetch_snapshot()))
+                continue
+            if line == "/jobs":
+                cmd_jobs()
+                continue
+            if line.startswith("/"):
+                should_exit, handled_resp = handle_hud_command(assistant, line)
+                if should_exit:
+                    break
+                if handled_resp is not None:
+                    print(handled_resp)
+                    continue
+            ans = assistant.process_command(line, voice_output=voice)
+            _save_session(assistant)
+            st = assistant.last_stats
+            if st.get("tokens_per_sec"):
+                print(f"  \033[38;5;244m[{st.get('eval_count', 0)} tok · {st['tokens_per_sec']} tok/s · {st.get('duration_sec', 0)}s]\033[0m")
+            elif st.get("tokens_saved"):
+                print(f"  \033[38;5;244m[Zero-Token Router · Saved ~{st['tokens_saved']} tok]\033[0m")
+            print(f"\033[1;38;5;87mNova:\033[0m {ans}")
+    finally:
+        _floating_hud.stop()
 
 
 def cmd_live(mode=None, args: Optional[argparse.Namespace] = None):

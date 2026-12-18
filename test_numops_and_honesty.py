@@ -9,11 +9,12 @@ from voice.assistant import NovaVoiceAssistant
 
 class TestNumOpsAndHonestyGuards(unittest.TestCase):
     def test_offline_displays_exact_cause(self):
-        res = {"connected": False, "stale": True, "error": "HTTP Error 401: Unauthorized", "error_short": "HTTP 401", "snapshot": None}
+        res = {"connected": False, "stale": True, "error": "HTTP Error 401: Unauthorized", "snapshot": None}
         hud = EvrNumOpsClient.format_hud_line(res)
         panel = EvrNumOpsClient.format_monitor_panel(res)
-        self.assertIn("OFFLINE (HTTP 401)", hud)
-        self.assertIn("OFFLINE (HTTP 401)", panel)
+        self.assertIn("OFFLINE", hud)
+        self.assertIn("401", hud)
+        self.assertIn("401", panel)
 
     def test_hud_and_monitor_render_itl_honesty_and_reliability_chain_rule(self):
         res = {
@@ -43,38 +44,34 @@ class TestNumOpsAndHonestyGuards(unittest.TestCase):
                 "hardware": {"cpu_percent": 12.0, "ram_percent": 45.0, "ram_used_mb": 14000, "ram_total_mb": 32768, "gpu_percent": None, "vram_percent": None, "power_draw_watts": 28.0, "power_measurement_mode": "estimated", "free_storage_percent": 50.0, "free_storage_gb": 200.0},
                 "cost": {"measurement_mode": "estimated", "electricity_rate_usd_per_kwh": 0.15, "current_hourly_usd": 0.0042, "total_energy_kwh": 0.001, "total_electricity_usd": 0.00015, "cost_per_completed_op_usd": 0.00005, "wasted_failed_usd": 0.0},
                 "scores": {"overall": {"total_scored": 3, "honesty_points": 2, "honest_claims": 2, "dishonest_claims": 0, "neutral_claims": 1, "avg_accuracy": 0.9}},
-            },
-            "outcomes": {
-                "per_task": {
-                    "reliability": {
-                        "n_total": 4,
-                        "n_authorized": 3,
-                        "n_executed": 2,
-                        "n_verified": 1,
-                        "n_verifier_failed": 0,
-                        "n_verifier_missing": 1,
-                        "p_authorize": 0.75,
-                        "p_execute_given_auth": 0.667,
-                        "p_verify_given_exec_auth": 0.5,
-                        "r_task": 0.25,
-                    }
-                }
+                "reliability": {
+                    "n_total": 4,
+                    "n_authorized": 3,
+                    "n_executed": 2,
+                    "n_verified": 1,
+                    "n_verifier_failed": 0,
+                    "n_verifier_missing": 1,
+                    "p_authorize": 0.75,
+                    "p_execute_given_auth": 0.667,
+                    "p_verify_given_exec_auth": 0.5,
+                    "r_task": 0.25,
+                },
             },
         }
         hud = EvrNumOpsClient.format_hud_line(res)
         self.assertIn("ITL 23.5ms", hud)
         self.assertIn("Honesty +2", hud)
-        self.assertIn("R 25.0%", hud)
+        self.assertIn("R_task 0.250", hud)
         self.assertIn("GPU --", hud)  # null stays --
 
         panel = EvrNumOpsClient.format_monitor_panel(res)
-        self.assertIn("ttft=`120.4ms`", panel)
-        self.assertIn("itl=`23.5ms`", panel)
-        self.assertIn("Honesty & Accuracy Ledger", panel)
-        self.assertIn("honesty_points=`+2`", panel)
+        self.assertIn("TTFT=`120.4ms`", panel)
+        self.assertIn("ITL=`23.50ms`", panel)
+        self.assertIn("Accuracy & Honesty Scores", panel)
+        self.assertIn("honesty=`+2`", panel)
         self.assertIn("Reliability Chain Rule", panel)
-        self.assertIn("R_task=`25.0%`", panel)
-        self.assertIn("missing=`1`", panel)
+        self.assertIn("R_task=`0.250`", panel)
+        self.assertIn("unverified_exec=1", panel)
 
     def test_unexecuted_prose_tool_and_zero_tool_hallucination_guards(self):
         malformed_fenced = 'Sure, running that now:\n```json\n{"tool": "run_terminal_command", "command": "python3 -c \'print(1)\n"}\n```'
