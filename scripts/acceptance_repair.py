@@ -230,13 +230,16 @@ def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) 
 
         goal = (
             "Read ledger_math.py and test_ledger_math.py using read_file. "
-            "Then you MUST call write_file to overwrite ledger_math.py with BOTH bugs fixed "
-            "so all 4 tests in test_ledger_math.py pass. Do NOT return final_answer until "
-            "after write_file succeeds."
+            "Then use edit_file (or write_file) to fix BOTH bugs in ledger_math.py. "
+            "Then call run_command with {\"argv\": [\"python3\", \"-m\", \"unittest\", \"-v\", \"test_ledger_math.py\"]} "
+            "to verify all 4 tests pass. If any test or syntax check fails, fix it and re-run run_command "
+            "before returning final_answer."
         )
         env = os.environ.copy()
         env["EVR_BASE_URL"] = base_url
         env["EVR_MODEL"] = model
+        env["SPARK_ACCEPTANCE_STDIN_APPROVAL"] = "1"
+        env.setdefault("SPARK_OS_SANDBOX", "0")
         if token:
             env["EVR_AUTH_TOKEN"] = token
 
@@ -244,7 +247,7 @@ def run_spark_runner(base_url: str, model: str, token: str, timeout: int = 180) 
             [str(spark_bin), goal],
             cwd=str(work_dir),
             env=env,
-            input="y\ny\ny\ny\ny\n",
+            input="y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n",
             capture_output=True,
             text=True,
             timeout=timeout,
