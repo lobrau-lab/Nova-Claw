@@ -224,17 +224,35 @@ class NovaVoiceAssistant:
                 pass
         return raw
 
+    _FENCED_PROSE_TOOL_RE = re.compile(
+        r"(?:"
+        r"```(?:json)?\s*\{\s*\"(?:tool|function|tool_calls)\"\s*:"
+        r"|<tool_call>\s*(?:\{|<function=)"
+        r"|<\|tool_call\|>"
+        r")",
+        re.IGNORECASE | re.DOTALL,
+    )
+
     _UNVERIFIED_EXEC_RE = re.compile(
         r"(?:"
         r"\b(?:the\s+)?operation\s+(?:was\s+successful|completed\s+(?:successfully|exactly\s+as\s+planned))\b"
-        r"|\bsuccessfully\s+(?:executed|completed|moved|deleted|committed|pushed|written|saved|created)\b"
+        r"|\bsuccessfully\s+(?:executed|completed|moved|deleted|committed|pushed|written|saved|created|edited|updated|patched|built|verified)\b"
         r"|\b(?:audit\s+(?:commenced|is\s+complete|completed)|deep\s+scan\b.{0,40}\bis\s+finished)\b"
-        r"|\bhave\s+been\s+(?:gathered|moved|saved|written|deleted|committed|pushed)\b"
+        r"|\bhave\s+been\s+(?:gathered|moved|saved|written|deleted|committed|pushed|applied|updated|edited|patched|verified)\b"
+        r"|\bi\s+(?:have\s+)?(?:edited|modified|updated|patched|created|wrote|ran|executed|built|verified)\s+(?:`?[~./\w-]+"
+        r"|the\s+(?:file|config|build|tests?|script|repo))\b"
+        r"|\b(?:bazel\s+build|pytest|unittest|cargo\s+test|go\s+test|nvidia-smi)\b.{0,60}\b(?:passed|succeeded|verified|detected|ok|completed)\b"
+        r"|\ball\s+\d*\s*tests?\s+(?:passed|pass|succeeded)\b"
+        r"|\bbuild\s+(?:succeeded|completed\s+successfully|passed)\b"
         r"|\bdelivered\s+via\s+[`'\"]?[^`'\"]+\.(?:md|txt|json|py|csv|pdf)[`'\"]?"
         r"|✅\s*(?:yes,\s*it\s+was\s+successful|the\s+operation\s+was\s+successful|done|completed)"
         r")",
         re.IGNORECASE,
     )
+
+    @classmethod
+    def _looks_like_unexecuted_prose_tool(cls, text: str) -> bool:
+        return bool(cls._FENCED_PROSE_TOOL_RE.search(text or ""))
 
     @classmethod
     def _looks_like_unverified_execution_claim(cls, text: str) -> bool:
@@ -2300,10 +2318,16 @@ class NovaVoiceAssistant:
                     )
                     task_store.update_status(task_id, "PAUSED")
                 else:
-                    if tool_calls_count == 0 and self._looks_like_unverified_execution_claim(final_content):
+                    if self._looks_like_unexecuted_prose_tool(final_content):
                         unverified_execution_claim = True
                         final_content = (
-                            "[⚠️ Unverified: No tool or shell command actually ran on this turn.]\n"
+                            "[⚠️ Unexecuted Tool Block: The model emitted raw tool JSON in prose instead of a native tool call — NO tool or shell command ran.]\n"
+                            + final_content
+                        )
+                    elif tool_calls_count == 0 and self._looks_like_unverified_execution_claim(final_content):
+                        unverified_execution_claim = True
+                        final_content = (
+                            "[⚠️ Unverified / Zero-Tool Guard: No tool, file edit, or shell command actually ran on this turn.]\n"
                             + final_content
                         )
                     task_completed = True

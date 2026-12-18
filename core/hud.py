@@ -325,7 +325,7 @@ def collect_telemetry(active_jobs_count: int = 0) -> dict:
     evr_numops = None
     try:
         from core.numops_client import EvrNumOpsClient
-        evr_numops = EvrNumOpsClient(timeout=0.35).fetch_snapshot()
+        evr_numops = EvrNumOpsClient(timeout=1.5).fetch_snapshot()
     except Exception:
         pass
     return {

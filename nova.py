@@ -295,7 +295,7 @@ def cmd_repl(voice: bool = False, args: Optional[argparse.Namespace] = None):
     except Exception:
         pass
     from core.numops_client import EvrNumOpsClient
-    _numops = EvrNumOpsClient(timeout=0.35)
+    _numops = EvrNumOpsClient(timeout=1.5)
     _snap_res = _numops.fetch_snapshot()
     _evr_line = EvrNumOpsClient.format_hud_line(_snap_res).strip()
     print("\033[1;35m╭────────────────────────────────────────────────────────────────────────╮\033[0m")
