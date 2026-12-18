@@ -12,6 +12,7 @@ import os
 import json
 import re
 import time
+import uuid
 import html
 import gc
 from contextlib import nullcontext
@@ -56,6 +57,7 @@ class ModelResidencyManager:
     ):
         self.model_name = model_name or os.getenv("NOVA_MODEL", config.DEFAULT_MODEL)
         self.backend = config.MODEL_BACKEND
+        self.session_id = os.getenv("NOVA_SESSION_ID") or getattr(self, "session_id", None) or f"nova:{uuid.uuid4().hex[:12]}"
         self._last_load_error: Optional[str] = None
         if self.backend == "omlx":
             self._ensure_loaded()
@@ -340,12 +342,17 @@ class ModelResidencyManager:
             payload["tools"] = tools
 
         api_key = self._resolve_omlx_api_key()
+        session_id = getattr(self, "session_id", None) or os.getenv("NOVA_SESSION_ID")
+        if not session_id:
+            session_id = f"nova:{uuid.uuid4().hex[:12]}"
+            self.session_id = session_id
         request = urllib.request.Request(
             f"{config.OMLX_URL}/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "X-EVR-Agent": "nova-claw",
+                "X-EVR-Session": session_id,
                 **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
             },
             method="POST",

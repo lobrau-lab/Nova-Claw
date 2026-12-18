@@ -432,10 +432,16 @@ class FloatingHudOverlay:
             ram = _fmt_num(hw.get("ram_percent"), "%", 0)
             cpu = _fmt_num(hw.get("cpu_percent"), "%", 0)
             watts = _fmt_num(hw.get("power_draw_watts"), "W", 0)
+            if watts != "--" and hw.get("power_measurement_mode") == "estimated":
+                watts = f"{watts} est."
             hr = _fmt_num(cost.get("current_hourly_usd"), "/h", 4)
             ag_state = str(ag.get("state") or "idle").upper()
             r_task = _fmt_num(rel.get("r_task"), "", 3) if rel else "--"
-            honesty = f"{scores['total_points']:+d}" if scores.get("total_points") is not None else "--"
+            score_overall = scores.get("overall") if isinstance(scores.get("overall"), dict) else scores
+            h_pts = score_overall.get("honesty_points")
+            if h_pts is None:
+                h_pts = score_overall.get("total_points")
+            honesty = f"{int(h_pts):+d}" if h_pts is not None else "--"
             in_tok = int(inf.get("total_input_tokens") or 0)
             out_tok = int(inf.get("total_output_tokens") or 0)
 
