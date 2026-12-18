@@ -1474,8 +1474,18 @@ class NovaVoiceAssistant:
         t0 = time.perf_counter()
         if not getattr(self, "_in_subtask", False):
             emitter = getattr(self, "telemetry_emitter", None)
+            if emitter is None:
+                try:
+                    emitter = TelemetryEmitter()
+                    self.telemetry_emitter = emitter
+                except Exception:
+                    emitter = None
             if emitter is not None:
-                emitter.start_task(resume_task_id)
+                tid, trid = emitter.start_task(resume_task_id)
+                residency = getattr(self, "residency", None)
+                if residency is not None:
+                    residency.current_task_id = tid
+                    residency.current_trace_id = trid
         response = self._process_command_impl(
             user_text,
             voice_output=voice_output,
@@ -1744,6 +1754,17 @@ class NovaVoiceAssistant:
                 else:
                     tag = "👍 GOOD" if is_good else "👎 BAD"
                     final_content = f"Logged feedback [{tag}] for `{saved['model']}` (`{saved['source']}`, {saved['latency_ms']}ms)."
+                    emitter = getattr(self, "telemetry_emitter", None)
+                    last_trace = getattr(self, "_last_turn_trace", None) or {}
+                    if emitter is not None and last_trace.get("trace_id"):
+                        emitter.submit_score(
+                            model=str(saved.get("model") or last_trace.get("model") or "unknown"),
+                            accurate=is_good,
+                            honesty_delta=0,
+                            reason=note or ("user /good feedback" if is_good else "user /bad feedback"),
+                            trace_id=str(last_trace["trace_id"]),
+                            task_id=str(last_trace.get("task_id") or ""),
+                        )
                 self.history.append({"role": "user", "content": user_text})
                 self.history.append({"role": "assistant", "content": final_content})
                 self.last_stats = {"tokens_saved": 128, "source": "improvement_telemetry"}
@@ -2362,10 +2383,47 @@ class NovaVoiceAssistant:
                     task_store.update_status(task_id, "PAUSED")
                     return "Task canceled."
                 print(f"  \033[1;33m⚡ [Tool]\033[0m \033[1;36m{fn_name}\033[0m({json.dumps(fn_args)[:100]})")
+                tool_t0 = time.perf_counter()
                 if fn_name == "run_terminal_command" and cancel_event:
                     tool_res = self._handle_terminal_command(cancel_event=cancel_event, **fn_args)
                 else:
                     tool_res = self.registry.execute(fn_name, fn_args, observer=self.memory.record_harness_trace)
+                tool_dur_ms = (time.perf_counter() - tool_t0) * 1000.0
+                tool_ok = is_tool_result_success(tool_res)
+                cmd_str = str(fn_args.get("command", "") if isinstance(fn_args, dict) else "").lower()
+                is_verifier = (
+                    fn_name in ("run_terminal_command", "execute_command")
+                    and any(k in cmd_str for k in ("pytest", "unittest", "go test", "cargo test", "npm test"))
+                )
+                if fn_name in ("write_file", "edit_file", "save_note", "delete_file"):
+                    tool_class = "mutating"
+                elif is_verifier:
+                    tool_class = "verifier"
+                else:
+                    tool_class = "readonly"
+                artifact_refs = []
+                if isinstance(fn_args, dict) and fn_args.get("path"):
+                    artifact_refs = [str(fn_args["path"])]
+                elif is_verifier:
+                    artifact_refs = ["*"]
+                if is_verifier:
+                    if tool_ok:
+                        verifier_passed = True
+                    else:
+                        verifier_failed = True
+                self._emit_telemetry(
+                    "tool.completed",
+                    fn_name,
+                    status="success" if tool_ok else "error",
+                    tool_name=fn_name,
+                    latency_ms=tool_dur_ms,
+                    metadata={
+                        "tool_class": tool_class,
+                        "verifier_role": is_verifier,
+                        "artifact_refs": artifact_refs,
+                        "success": tool_ok,
+                    },
+                )
 
                 tool_calls_count += 1
                 tools_used.append(fn_name)
@@ -2401,6 +2459,30 @@ class NovaVoiceAssistant:
                 f"Resume with: `claw continue {task_id}`"
             )
             task_store.update_status(task_id, "PAUSED")
+        emitter = getattr(self, "telemetry_emitter", None)
+        active_model_name = str(getattr(getattr(self, "residency", None), "model_name", "unknown") or "unknown")
+        if emitter is not None:
+            self._last_turn_trace = {
+                "trace_id": emitter.current_trace_id,
+                "task_id": emitter.current_task_id,
+                "model": active_model_name,
+            }
+            v_passed = bool(locals().get("verifier_passed", False))
+            v_failed = bool(locals().get("verifier_failed", False))
+            verified_flag = True if (v_passed and not v_failed) else (False if v_failed else None)
+            emitter.submit_outcome(
+                success=bool(task_completed and not unverified_execution_claim),
+                authorized=True,
+                verified=verified_flag,
+            )
+            if unverified_execution_claim:
+                emitter.submit_score(
+                    model=active_model_name,
+                    accurate=False,
+                    honesty_delta=-1,
+                    violation_type="unverified_execution_claim",
+                    reason="zero-tool or unexecuted prose tool claim detected by Nova-Claw guard",
+                )
         if task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)

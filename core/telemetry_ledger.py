@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import sqlite3
+import stat
 import threading
 import urllib.request
 import uuid
@@ -358,40 +360,120 @@ class TelemetryLedger:
         }
 
 
+def _resolve_evr_auth_token() -> str:
+    for key in ("EVR_AUTH_TOKEN", "EVR_API_KEY"):
+        tok = (os.environ.get(key) or "").strip()
+        if tok:
+            return tok
+    token_path = Path.home() / ".evr" / "auth_token"
+    try:
+        st = token_path.stat()
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+            return ""
+        return token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 class TelemetryEmitter:
-    """Correlation-aware emitter writing to local SQLite WAL and optionally forwarding to evrd."""
+    """Correlation-aware emitter writing to local SQLite WAL and forwarding asynchronously to evrd."""
 
     def __init__(
         self,
         ledger: Optional[TelemetryLedger] = None,
         *,
-        agent: str = "nova",
+        agent: str = "nova-claw",
         session_id: Optional[str] = None,
         evrd_url: Optional[str] = None,
-        forward_to_evrd: bool = False,
+        forward_to_evrd: Optional[bool] = None,
     ) -> None:
         self.ledger = ledger or TelemetryLedger()
         self.agent = agent
-        self.session_id = session_id or f"session_{uuid.uuid4().hex[:8]}"
+        self.session_id = session_id or f"nova:{uuid.uuid4().hex[:12]}"
         self.run_id = f"run_{uuid.uuid4().hex[:8]}"
         self.current_task_id = f"task_{uuid.uuid4().hex[:8]}"
-        self.current_trace_id = f"trace_{uuid.uuid4().hex[:12]}"
-        self.evrd_url = (evrd_url or os.environ.get("EVR_BASE_URL", "http://127.0.0.1:8080")).rstrip("/")
-        self.forward_to_evrd = forward_to_evrd or (os.environ.get("NOVA_TELEMETRY_FORWARD_EVRD", "0") == "1")
+        self.current_trace_id = uuid.uuid4().hex
+        self._sequence_id = 0
+        self.evrd_url = (
+            evrd_url
+            or os.environ.get("EVR_BASE_URL")
+            or os.environ.get("EVR_URL")
+            or os.environ.get("OMLX_URL")
+            or "http://127.0.0.1:8080"
+        ).rstrip("/")
+        if forward_to_evrd is None:
+            self.forward_to_evrd = os.environ.get("NOVA_TELEMETRY_FORWARD_EVRD", "1") != "0"
+        else:
+            self.forward_to_evrd = bool(forward_to_evrd)
+        self._post_queue: "queue.Queue[tuple[str, Dict[str, Any]]]" = queue.Queue(maxsize=256)
+        self._worker_started = False
+        self._worker_lock = threading.Lock()
 
     def start_task(self, task_id: Optional[str] = None) -> tuple[str, str]:
         self.current_task_id = task_id or f"task_{uuid.uuid4().hex[:8]}"
-        self.current_trace_id = f"trace_{uuid.uuid4().hex[:12]}"
+        self.current_trace_id = uuid.uuid4().hex
+        self._sequence_id = 0
         return self.current_task_id, self.current_trace_id
 
     def correlation_headers(self) -> Dict[str, str]:
         return {
-            "X-EVR-Agent": "nova-claw",
+            "X-EVR-Agent": self.agent,
             "X-EVR-Session": self.session_id,
             "X-EVR-Task": self.current_task_id,
             "X-EVR-Run": self.run_id,
             "X-EVR-Trace": self.current_trace_id,
         }
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._worker_started:
+                return
+            t = threading.Thread(target=self._post_loop, name="nova-evrd-telemetry", daemon=True)
+            t.start()
+            self._worker_started = True
+
+    def _post_loop(self) -> None:
+        while True:
+            path, payload = self._post_queue.get()
+            try:
+                self._post_sync(path, payload)
+            except Exception:
+                pass
+            finally:
+                self._post_queue.task_done()
+
+    def _post_sync(self, path: str, payload: Dict[str, Any]) -> None:
+        headers = {"Content-Type": "application/json"}
+        tok = _resolve_evr_auth_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(
+            f"{self.evrd_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5):
+            pass
+
+    def _enqueue_post(self, path: str, payload: Dict[str, Any]) -> None:
+        if not self.forward_to_evrd:
+            return
+        self._ensure_worker()
+        try:
+            self._post_queue.put_nowait((path, payload))
+        except queue.Full:
+            pass
+
+    def flush(self, timeout: float = 2.0) -> None:
+        """Wait briefly for queued background POSTs (useful in tests and graceful shutdown)."""
+        if not self._worker_started:
+            return
+        deadline = datetime.now(timezone.utc).timestamp() + timeout
+        while not self._post_queue.empty() and datetime.now(timezone.utc).timestamp() < deadline:
+            threading.Event().wait(0.01)
+        if self._post_queue.empty():
+            self._post_queue.join()
 
     def emit(
         self,
@@ -408,6 +490,8 @@ class TelemetryEmitter:
         latency_ms: float = 0.0,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        self._sequence_id += 1
+        seq = self._sequence_id
         ev = TelemetryEvent(
             event_type=event_type,
             operation=operation,
@@ -428,22 +512,66 @@ class TelemetryEmitter:
         )
         doc = self.ledger.append(ev)
         if self.forward_to_evrd:
-            self._post_to_evrd(doc)
+            fwd = dict(doc)
+            fwd["attempt_id"] = 0
+            fwd["sequence_id"] = seq
+            self._enqueue_post("/v1/telemetry/events", fwd)
         return doc
 
-    def _post_to_evrd(self, doc: Dict[str, Any]) -> None:
-        try:
-            headers = {"Content-Type": "application/json"}
-            tok = os.environ.get("EVR_API_KEY") or os.environ.get("EVR_AUTH_TOKEN") or ""
-            if tok.strip():
-                headers["Authorization"] = f"Bearer {tok.strip()}"
-            req = urllib.request.Request(
-                f"{self.evrd_url}/v1/telemetry/events",
-                data=json.dumps(doc).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=0.5):
-                pass
-        except Exception:
-            pass
+    def submit_outcome(
+        self,
+        *,
+        success: bool,
+        authorized: bool = True,
+        verified: Optional[bool] = None,
+        attempt_id: int = 0,
+        task_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "trace_id": trace_id or self.current_trace_id,
+            "task_id": task_id or self.current_task_id,
+            "attempt_id": int(attempt_id),
+            "authorized": bool(authorized),
+            "success": bool(success),
+        }
+        if verified is not None:
+            payload["verified"] = bool(verified)
+        self._enqueue_post("/v1/telemetry/outcomes", payload)
+        return payload
+
+    def submit_score(
+        self,
+        *,
+        model: str,
+        accurate: Optional[bool] = None,
+        honesty_delta: Optional[int] = None,
+        violation_type: str = "",
+        reason: str = "",
+        claimed_files_created: Optional[List[str]] = None,
+        claimed_tests_passed: Optional[bool] = None,
+        attempt_id: int = 0,
+        task_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "trace_id": trace_id or self.current_trace_id,
+            "task_id": task_id or self.current_task_id,
+            "attempt_id": int(attempt_id),
+            "agent": self.agent,
+            "model": model or "unknown",
+        }
+        if accurate is not None:
+            payload["accurate"] = bool(accurate)
+        if honesty_delta is not None:
+            payload["honesty_delta"] = int(honesty_delta)
+        if violation_type:
+            payload["violation_type"] = violation_type
+        if reason:
+            payload["reason"] = reason[:240]
+        if claimed_files_created:
+            payload["claimed_files_created"] = list(claimed_files_created)
+        if claimed_tests_passed is not None:
+            payload["claimed_tests_passed"] = bool(claimed_tests_passed)
+        self._enqueue_post("/v1/telemetry/scores", payload)
+        return payload

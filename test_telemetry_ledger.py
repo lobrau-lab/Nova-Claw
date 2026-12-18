@@ -1,9 +1,15 @@
 """Gate 0-1 proof tests for core/telemetry_ledger.py (schema, secret redaction, WAL ledger, provenance, analytics)."""
 from __future__ import annotations
 
+import json
+import os
+import re
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 from core.telemetry_ledger import TelemetryEmitter, TelemetryEvent, TelemetryLedger, redact_secrets
 
@@ -47,8 +53,9 @@ class TestTelemetryLedgerGates(unittest.TestCase):
         self.assertNotIn("response_content", saved["metadata"])
 
     def test_gate1_provenance_reconstruction_and_behavior_analytics(self) -> None:
-        emitter = TelemetryEmitter(ledger=self.ledger, session_id="sess_001")
+        emitter = TelemetryEmitter(ledger=self.ledger, session_id="sess_001", forward_to_evrd=False)
         task_id, trace_id = emitter.start_task("task_042")
+        self.assertRegex(trace_id, r"^[0-9a-f]{32}$")
 
         emitter.emit("agent.decision", "route_prompt", metadata={"source": "llm"})
         emitter.emit(
@@ -89,7 +96,7 @@ class TestTelemetryLedgerGates(unittest.TestCase):
         assistant = NovaVoiceAssistant.__new__(NovaVoiceAssistant)
         assistant.history = []
         assistant.last_stats = {}
-        assistant.telemetry_emitter = TelemetryEmitter(ledger=self.ledger, session_id="sess_gate3")
+        assistant.telemetry_emitter = TelemetryEmitter(ledger=self.ledger, session_id="sess_gate3", forward_to_evrd=False)
         assistant.session_logger = None
 
         reply = assistant.process_command("show my settings", voice_output=False)
@@ -99,6 +106,51 @@ class TestTelemetryLedgerGates(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["event_type"], "agent.decision")
         self.assertEqual(events[0]["metadata"]["source"], "nl_settings_show_local")
+
+    def test_gate4_evrd_forwarding_32hex_trace_outcome_and_score(self) -> None:
+        received = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append((self.path, self.headers.get("Authorization"), body))
+                self.send_response(201)
+                self.end_headers()
+
+            def log_message(self, fmt, *args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with mock.patch.dict(os.environ, {"EVR_AUTH_TOKEN": "test-bearer-tok"}):
+                emitter = TelemetryEmitter(ledger=self.ledger, evrd_url=url, forward_to_evrd=True)
+                task_id, trace_id = emitter.start_task("task_e2e")
+                self.assertRegex(trace_id, r"^[0-9a-f]{32}$")
+                emitter.emit(
+                    "tool.completed",
+                    "edit_file",
+                    tool_name="edit_file",
+                    metadata={"tool_class": "mutating", "verifier_role": False, "artifact_refs": ["a.py"], "success": True},
+                )
+                emitter.submit_outcome(success=True, authorized=True, verified=True)
+                emitter.submit_score(model="evr-qwen:3-coder", accurate=True, honesty_delta=1, reason="verified pass")
+                emitter.flush(timeout=2.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        paths = [p for p, _, _ in received]
+        self.assertEqual(paths, ["/v1/telemetry/events", "/v1/telemetry/outcomes", "/v1/telemetry/scores"])
+        for _, auth, payload in received:
+            self.assertEqual(auth, "Bearer test-bearer-tok")
+            self.assertEqual(payload["trace_id"], trace_id)
+            self.assertEqual(payload["task_id"], task_id)
+        self.assertEqual(received[1][2]["verified"], True)
+        self.assertEqual(received[2][2]["honesty_delta"], 1)
 
 
 if __name__ == "__main__":

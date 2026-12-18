@@ -346,15 +346,23 @@ class ModelResidencyManager:
         if not session_id:
             session_id = f"nova:{uuid.uuid4().hex[:12]}"
             self.session_id = session_id
+        trace_id = (getattr(self, "current_trace_id", None) or "").strip()
+        task_id = (getattr(self, "current_task_id", None) or "").strip()
+        req_headers = {
+            "Content-Type": "application/json",
+            "X-EVR-Agent": "nova-claw",
+            "X-EVR-Session": session_id,
+        }
+        if trace_id:
+            req_headers["X-EVR-Trace"] = trace_id
+        if task_id:
+            req_headers["X-EVR-Task"] = task_id
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
         request = urllib.request.Request(
             f"{config.OMLX_URL}/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "X-EVR-Agent": "nova-claw",
-                "X-EVR-Session": session_id,
-                **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
-            },
+            headers=req_headers,
             method="POST",
         )
         started = time.time()
