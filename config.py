@@ -101,13 +101,14 @@ RESERVE_RAM_MB = round(3072.0 * RESERVE_STRICTNESS_FACTOR, 1)  # 3225.6 MB minim
 MAX_SWAP_MB = round(2048.0 * STRICTNESS_FACTOR, 1)             # 1945.6 MB swap trigger point
 BASE_DYNAMIC_DELAY = round(0.05 * RESERVE_STRICTNESS_FACTOR, 4) # 0.0525s base interval
 
-# Context/memory lifecycle — tightened by 5% (32k baseline)
-MAX_CONTEXT_TOKENS = int(os.getenv("NOVA_MAX_CONTEXT_TOKENS", "32768"))
+# Context/memory lifecycle — 64K default baseline (models with 262K profiles scale dynamically)
+MAX_CONTEXT_TOKENS = int(os.getenv("NOVA_MAX_CONTEXT_TOKENS", "65536"))
+MAX_HISTORY_MESSAGES = max(12, int(os.getenv("NOVA_MAX_HISTORY_MESSAGES", "64")))
 CONTEXT_ROLLOVER_RATIO = float(os.getenv("NOVA_CONTEXT_ROLLOVER_RATIO", "0.80"))   # 80% context rollover trigger
 CONTEXT_ROLLOVER_FRACTION = float(os.getenv("NOVA_CONTEXT_ROLLOVER_FRACTION", "0.40"))
 MEMORY_COMPACTION_INTERVAL_SECONDS = int(os.getenv("NOVA_MEMORY_COMPACTION_INTERVAL", "3420"))  # 5% stricter than 3600
-MEMORY_COMPACTION_MAX_CHARS = int(os.getenv("NOVA_MEMORY_MAX_CHARS", "22800"))      # 5% stricter than 24000
-MEMORY_INJECT_MAX_CHARS = int(os.getenv("NOVA_MEMORY_INJECT_MAX_CHARS", "1200"))
+MEMORY_COMPACTION_MAX_CHARS = int(os.getenv("NOVA_MEMORY_MAX_CHARS", "64000"))
+MEMORY_INJECT_MAX_CHARS = int(os.getenv("NOVA_MEMORY_INJECT_MAX_CHARS", "4096"))
 MAX_AGENT_STEPS = min(950, max(1, int(os.getenv("NOVA_MAX_AGENT_STEPS", "95"))))    # 5% stricter than 100/1000
 MAX_COMMAND_TIMEOUT_SECONDS = 1800
 DEFAULT_COMMAND_TIMEOUT_SECONDS = min(
@@ -115,8 +116,8 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = min(
     max(1, int(os.getenv("NOVA_COMMAND_TIMEOUT_SECONDS", "114"))),                  # 5% stricter than 120s
 )
 METAL_LEASE_WAIT_SECONDS = max(0.0, float(os.getenv("NOVA_METAL_LEASE_WAIT_SECONDS", "5.0")))
-MAX_TOOL_OUTPUT_CHARS = int(os.getenv("NOVA_MAX_TOOL_OUTPUT_CHARS", "5700"))        # 5% stricter than 6000
-MAX_TRACE_RESULT_CHARS = int(os.getenv("NOVA_MAX_TRACE_RESULT_CHARS", "3800"))      # 5% stricter than 4000
+MAX_TOOL_OUTPUT_CHARS = int(os.getenv("NOVA_MAX_TOOL_OUTPUT_CHARS", "16000"))
+MAX_TRACE_RESULT_CHARS = int(os.getenv("NOVA_MAX_TRACE_RESULT_CHARS", "8000"))
 
 # KV prefix cache budget — tightened by 5%
 KV_CACHE_SLOTS = int(os.getenv("NOVA_KV_SLOTS", "8"))
@@ -166,12 +167,12 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "temperature": 0.2,
         "top_p": 0.9,
         "max_tokens": _evr_max_tokens(4096),
-        "max_context_tokens": 32768,
+        "max_context_tokens": 65536,
         "kv_slots": 4,
         "enable_thinking": False,
         "capabilities": ["coding", "tools", "reasoning", "system", "uncensored"],
         "required_memory_mb": 17200,
-        "description": "EvrQwenHeretic (Qwen 3.8 27B Uncensored Q4_K_M noMTP OpenCode-Safe GGUF, 262K capable / 32K default) via evrd.",
+        "description": "EvrQwenHeretic (Qwen 3.8 27B Uncensored Q4_K_M noMTP OpenCode-Safe GGUF, 262K capable / 64K default) via evrd.",
     },
     "evr-qwen:3.5": {
         "family": "evr",
@@ -301,8 +302,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.3,
         "top_p": 0.92,
-        "max_tokens": 1536,
-        "max_context_tokens": 16384,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 65536,
         "kv_slots": 6,
         "enable_thinking": False,
         "capabilities": ["general", "reasoning", "tools"],
@@ -317,8 +318,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.25,
         "top_p": 0.92,
-        "max_tokens": 1536,
-        "max_context_tokens": 16384,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 65536,
         "kv_slots": 8,
         "enable_thinking": False,
         "capabilities": ["coding", "reasoning", "tools"],
@@ -333,8 +334,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.3,
         "top_p": 0.92,
-        "max_tokens": 1536,
-        "max_context_tokens": 16384,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 65536,
         "kv_slots": 6,
         "enable_thinking": False,
         "capabilities": ["general", "tools"],
@@ -349,8 +350,8 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "backend": "omlx",
         "temperature": 0.25,
         "top_p": 0.90,
-        "max_tokens": 1536,
-        "max_context_tokens": 16384,
+        "max_tokens": _evr_max_tokens(4096),
+        "max_context_tokens": 65536,
         "kv_slots": 8,
         "enable_thinking": False,
         "capabilities": ["structured_tools", "coding", "reasoning"],

@@ -24,13 +24,25 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 
+def _resolve_evr_home() -> Optional[Path]:
+    evr_home = (os.environ.get("EVR_HOME") or "").strip()
+    if evr_home:
+        return Path(evr_home).expanduser()
+    if (os.environ.get("EVR_ENV") or "").strip().lower() == "test":
+        return None
+    return Path.home() / ".evr"
+
+
 def _load_evr_auth_token() -> str:
-    """Resolve evrd bearer token from env or owner-only ~/.evr/auth_token (mode <= 0600)."""
+    """Resolve evrd bearer token from env or owner-only $EVR_HOME/auth_token (mode <= 0600)."""
     for env_key in ("EVR_AUTH_TOKEN", "EVR_API_KEY"):
         tok = (os.environ.get(env_key) or "").strip()
         if tok:
             return tok
-    token_path = Path.home() / ".evr" / "auth_token"
+    evr_home = _resolve_evr_home()
+    if evr_home is None:
+        return ""
+    token_path = evr_home / "auth_token"
     try:
         st = token_path.stat()
         if not stat.S_ISREG(st.st_mode):

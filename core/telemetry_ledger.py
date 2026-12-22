@@ -23,9 +23,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-DEFAULT_LEDGER_PATH = Path(
-    os.environ.get("EVR_EVENTS_DB", str(Path.home() / ".evr" / "telemetry" / "events.db"))
-)
+def _resolve_evr_home() -> Optional[Path]:
+    evr_home = (os.environ.get("EVR_HOME") or "").strip()
+    if evr_home:
+        return Path(evr_home).expanduser()
+    if (os.environ.get("EVR_ENV") or "").strip().lower() == "test":
+        return None
+    return Path.home() / ".evr"
+
+
+def _default_ledger_path() -> Path:
+    explicit = (os.environ.get("EVR_EVENTS_DB") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    evr_home = _resolve_evr_home()
+    if evr_home is None:
+        return Path("/tmp/evr-test/telemetry/events.db")
+    return evr_home / "telemetry" / "events.db"
+
+
+DEFAULT_LEDGER_PATH = _default_ledger_path()
 
 ALLOWED_EVENT_TYPES = frozenset(
     {
@@ -365,7 +382,10 @@ def _resolve_evr_auth_token() -> str:
         tok = (os.environ.get(key) or "").strip()
         if tok:
             return tok
-    token_path = Path.home() / ".evr" / "auth_token"
+    evr_home = _resolve_evr_home()
+    if evr_home is None:
+        return ""
+    token_path = evr_home / "auth_token"
     try:
         st = token_path.stat()
         if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:

@@ -61,7 +61,7 @@ class MemoryManager:
         self.short_term_path = short_term_path or (self.path.parent / "short_term_memory.json")
         self.lt_path = lt_path or getattr(config, "LT_MEMORY_MARKDOWN_PATH", self.path.parent / "lt-memory.md")
         self.lt_path.parent.mkdir(parents=True, exist_ok=True)
-        self.short_term_max_messages = 12
+        self.short_term_max_messages = max(12, int(getattr(config, "MAX_HISTORY_MESSAGES", 64)))
 
     # ------------------------------------------------------------------
     # Pool 1: Short-Term Memory Pool Helpers
@@ -176,9 +176,9 @@ class MemoryManager:
 
         short_term_lines = []
         if refresh:
-            for msg in active_history[-6:]:
+            for msg in active_history[-16:]:
                 role = str(msg.get("role", "user")).upper()
-                content = " ".join(str(msg.get("content", "")).split())[:180]
+                content = " ".join(str(msg.get("content", "")).split())[:360]
                 if content:
                     short_term_lines.append(f"- [{role}] {content}")
 
@@ -192,7 +192,7 @@ class MemoryManager:
                 long_term_hits = [dict(r) for r in rows]
 
         long_term_lines = [f"- [{m.get('category', 'general')}] {m.get('content', '')}" for m in long_term_hits]
-        markdown_tail = self.recall_tail(max_chars=2400) if refresh else ""
+        markdown_tail = self.recall_tail(max_chars=4096) if refresh else ""
         lt_chunks = self.search_lt_memory(user_text, limit=3) if refresh else []
 
         sections = []
@@ -220,8 +220,10 @@ class MemoryManager:
         self,
         history: List[Dict[str, Any]],
         prompt_tokens: int = 0,
+        max_context_tokens: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        token_trigger = prompt_tokens >= config.MAX_CONTEXT_TOKENS * config.CONTEXT_ROLLOVER_RATIO
+        ctx_limit = int(max_context_tokens or config.MAX_CONTEXT_TOKENS)
+        token_trigger = prompt_tokens >= ctx_limit * config.CONTEXT_ROLLOVER_RATIO
         length_trigger = len(history) > self.short_term_max_messages
         if not (token_trigger or length_trigger):
             self.save_short_term_pool(history)
@@ -250,12 +252,17 @@ class MemoryManager:
         history: List[Dict[str, Any]],
         prompt_tokens: int = 0,
         summarizer: Optional[Callable[[str], str]] = None,
+        max_context_tokens: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Post-turn deterministic helper: updates Short-Term Pool, rolls overflow
         into Long-Term Pool, records episodic summary, and compacts Long-Term Markdown if needed.
         """
-        updated_history = self.rollover_if_needed(history, prompt_tokens=prompt_tokens)
+        updated_history = self.rollover_if_needed(
+            history,
+            prompt_tokens=prompt_tokens,
+            max_context_tokens=max_context_tokens,
+        )
         self.save_short_term_pool(updated_history)
         if user_text and assistant_text:
             self.store.add_memory(
