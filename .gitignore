@@ -25,3 +25,15 @@ session-*.md
 providers.json
 local_models.json
 model_state.json
+
+# Model weights & training corpora (keep out of GitHub; store on Hugging Face)
+models/
+corpora/
+*.evrbin
+*.safetensors
+*.gguf
+*.npz
+*.ckpt
+*.pt
+*.pth
+*.onnx
