@@ -21,121 +21,100 @@ HEADER = """
 using namespace metal;
 """
 
-# Template kernel is specialized at build time by embedding constants.
+# Single-tile kernel (TM x TN), specialized at build time by embedding constants.
+# Follows SDK MPPTensorOpsMatMul2d example + MLX steel_gemm_thin_nax pattern:
+# tensor_inline views over MLX device pointers, cooperative destination, store.
+# Host side tiles over (M, N); each launch computes exactly one TMxTN tile.
+# Metal extents order is (inner/contiguous, outer): A(K,TM), B(TN,K), C(TN,TM).
 KERNEL_TMPL = r"""
-constant uint TM = {{TM}};
-constant uint TN = {{TN}};
-constant uint Kc = {{K}}; // dynamic extent in extents is allowed, but we pass K as arg too
+constexpr int TM = {{TM}};
+constexpr int TN = {{TN}};
+constexpr int Kc = {{K}};
 
-// mpp::tensor_ops::matmul2d descriptor
-auto desc = mpp::tensor_ops::matmul2d_descriptor(
-    TM, TN, /*dynamic K*/ metal::dynamic_extent,
+using extents_t = metal::dextents<int32_t, 2>;
+using strides_t = metal::array<int32_t, 2>;
+using tensor_t = metal::tensor<device float, extents_t, metal::tensor_inline>;
+
+// MLX passes inputs as const device float*; tensor ctor needs device float* (as in MLX steel kernels).
+tensor_t tA((device float*)Ain, extents_t(Kc, TM), strides_t{1, Kc});
+tensor_t tB((device float*)Bin, extents_t(TN, Kc), strides_t{1, TN});
+tensor_t tC((device float*)Cout, extents_t(TN, TM), strides_t{1, TN});
+
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    TM, TN, static_cast<int>(metal::dynamic_extent),
     /*transpose_left=*/false, /*transpose_right=*/false,
-    /*reduced_precision=*/false
-);
+    /*relaxed_precision=*/false);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
 
-auto A = mpp_tensor_view(Ain, metal::extents<int, TM, metal::dynamic_extent>(int(K)));
-auto B = mpp_tensor_view(Bin, metal::extents<int, metal::dynamic_extent, TN>(int(K), int(N)));
-auto C = mpp_tensor_view(Cout, metal::extents<int, TM, TN>());
+auto acc = op.get_destination_cooperative_tensor<tensor_t, tensor_t, float>();
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+}
+op.run(tA, tB, acc);
+acc.store(tC);
 
-auto matmul = desc.cooperative_matmul2d<decltype(A), decltype(B), decltype(C)>(A, B, C);
-matmul.run(
-    /*left_block=*/A,
-    /*right_block=*/B,
-    /*c_block=*/C,
-    /*k_tile=*/int(K),
-    /*m_tile_origin=*/0,
-    /*n_tile_origin=*/0
-);
-
-// Writeback to global memory; stamp every element via get_multidimensional_index.
-constexpr auto c_layout = matmul.get_destination_cooperative_tensor_layout();
-auto c_ct = matmul.get_destination_cooperative_tensor<decltype(C), c_layout>();
-for (uint i = 0; i < c_ct.get_capacity(); ++i) {
-    if (c_ct.is_valid_element(i)) {
-        auto idx = c_ct.get_multidimensional_index(i);
-        uint r = uint(idx[0]);
-        uint c = uint(idx[1]);
-        if (r < TM && c < TN) {
-            // store float result
-            Cout[r * N + c] = float(c_ct.get_element(i));
-            // stamp as non-zero uint32 to detect unwritten elements
-            Stamp[r * N + c] = nonce ^ (0x9E3779B9u + (r * 65537u) + c);
-        }
-    }
+// Stamp every tile element (host grid is one threadgroup of 128 threads).
+uint tid = thread_position_in_grid.x;
+for (uint idx = tid; idx < uint(TM * TN); idx += 128u) {
+    uint r = idx / uint(TN);
+    uint c = idx % uint(TN);
+    Stamp[idx] = nonce ^ (0x9E3779B9u + (r * 65537u) + c);
 }
 """
-
-
-def _build_kernel(mx, TM: int, TN: int):
-    src = KERNEL_TMPL.replace("{{TM}}", str(TM)).replace("{{TN}}", str(TN)).replace("{{K}}", "0")
-    # Use tensor arguments; shapes/extents are runtime for K.
-    # A: (TM,K) float32, B: (K,TN) float32, C: (TM,TN) float32 output, Stamp: (TM,TN) uint32
-    return mx.fast.metal_kernel(
-        name=f"mpp_matmul2d_tm{TM}_tn{TN}",
-        input_names=["Ain", "Bin"],
-        output_names=["Cout", "Stamp"],
-        header=HEADER,
-        source=src,
-        ensure_row_contiguous=True,
-    )
 
 
 def _run_case(mx, np, M: int, N: int, K: int, seed: int) -> Dict[str, Any]:
     TM, TN = 64, 32
     rng = np.random.default_rng(seed)
-    # Pad to tile for this simple validation kernel (tile-only kernel, one tile).
-    # We still test requested shape by placing data in top-left and checking that region.
-    A = rng.standard_normal((TM, K), dtype=np.float32)
-    B = rng.standard_normal((K, TN), dtype=np.float32)
-    # zero outside requested logical shape to keep reference deterministic
-    A_mask = np.zeros_like(A); A_mask[:M, :K] = 1.0
-    B_mask = np.zeros_like(B); B_mask[:K, :N] = 1.0
-    A = (A * A_mask).astype(np.float32)
-    B = (B * B_mask).astype(np.float32)
-
-    kernel = _build_kernel(mx, TM, TN)
+    A = rng.standard_normal((M, K), dtype=np.float32)
+    B = rng.standard_normal((K, N), dtype=np.float32)
     nonce = int(rng.integers(1, 2**31 - 1, dtype=np.uint32))
-    # Stamp output buffer initialized to zero to detect unwritten elements.
-    Cout_template = mx.zeros((TM, TN), dtype=mx.float32)
-    Stamp_template = mx.zeros((TM, TN), dtype=mx.uint32)
 
-    # The kernel uses K argument in extents; we pass via template? easier: compile per-K.
-    # Rebuild with K constant for extents where needed.
+    # One-tile kernel: tile host-side over (M, N), zero-padding edge tiles.
     src = KERNEL_TMPL.replace("{{TM}}", str(TM)).replace("{{TN}}", str(TN)).replace("{{K}}", str(K))
     kernel = mx.fast.metal_kernel(
         name=f"mpp_matmul2d_tm{TM}_tn{TN}_k{K}",
-        input_names=["Ain", "Bin"],
+        input_names=["Ain", "Bin", "nonce"],
         output_names=["Cout", "Stamp"],
         header=HEADER,
         source=src,
         ensure_row_contiguous=True,
     )
-    outputs = kernel(
-        inputs=[mx.array(A), mx.array(B)],
-        template=[Cout_template, Stamp_template],
-        grid=(32 * 4, 1, 1),  # execution_simdgroups<4> -> 4*32 threads
-        threadgroup=(32 * 4, 1, 1),
-        output_shapes=[(TM, TN), (TM, TN)],
-        output_dtypes=[mx.float32, mx.uint32],
-    )
-    Cout, Stamp = outputs
-    mx.eval(Cout, Stamp)
-    out = np.array(Cout)
-    stamp = np.array(Stamp).astype(np.uint32)
+
+    out = np.zeros((M, N), dtype=np.float32)
+    stamp = np.zeros((M, N), dtype=np.uint32)
+    bad_stamp = 0
+    # Kernel stamps with tile-local indices; validate stamp pattern per tile.
+    local_expected = (np.uint32(nonce) ^ (np.uint32(0x9E3779B9)
+                      + (np.arange(TM, dtype=np.uint32)[:, None] * np.uint32(65537))
+                      + np.arange(TN, dtype=np.uint32)[None, :]))
+    for m0 in range(0, M, TM):
+        rows = min(TM, M - m0)
+        for n0 in range(0, N, TN):
+            cols = min(TN, N - n0)
+            A_tile = np.zeros((TM, K), dtype=np.float32)
+            A_tile[:rows] = A[m0:m0 + rows]
+            B_tile = np.zeros((K, TN), dtype=np.float32)
+            B_tile[:, :cols] = B[:, n0:n0 + cols]
+            Cout, Stamp = kernel(
+                inputs=[mx.array(A_tile), mx.array(B_tile), np.uint32(nonce)],
+                grid=(32 * 4, 1, 1),  # execution_simdgroups<4> -> 4*32 threads
+                threadgroup=(32 * 4, 1, 1),
+                output_shapes=[(TM, TN), (TM, TN)],
+                output_dtypes=[mx.float32, mx.uint32],
+            )
+            mx.eval(Cout, Stamp)
+            tile_out = np.array(Cout)
+            tile_stamp = np.array(Stamp).astype(np.uint32)
+            out[m0:m0 + rows, n0:n0 + cols] = tile_out[:rows, :cols]
+            stamp[m0:m0 + rows, n0:n0 + cols] = tile_stamp[:rows, :cols]
+            bad_stamp += int(np.count_nonzero(tile_stamp[:rows, :cols] != local_expected[:rows, :cols]))
 
     ref = (A.astype(np.float32) @ B.astype(np.float32)).astype(np.float32)
-    # check only logical region
-    out_region = out[:M, :N]
-    ref_region = ref[:M, :N]
-    stamp_region = stamp[:M, :N]
-
-    metrics = error_metrics(out_region, ref_region)
-    unwritten = int(np.count_nonzero(stamp_region == 0))
-    # also verify stamp pattern for written elements
-    expected = (np.uint32(nonce) ^ (np.uint32(0x9E3779B9) + (np.arange(M, dtype=np.uint32)[:, None] * np.uint32(65537)) + np.arange(N, dtype=np.uint32)[None, :]))
-    bad_stamp = int(np.count_nonzero(stamp_region != expected))
-    ok = (unwritten == 0 and bad_stamp == 0 and (metrics.get("nan_count") or 0) == 0 and (metrics.get("inf_count") or 0) == 0 and (metrics.get("norm_max_abs_err") or 1.0) <= 1e-2)
+    metrics = error_metrics(out, ref)
+    unwritten = int(np.count_nonzero(stamp == 0))
+    _norm = metrics.get("norm_max_abs_err")
+    ok = (unwritten == 0 and bad_stamp == 0 and (metrics.get("nan_count") or 0) == 0 and (metrics.get("inf_count") or 0) == 0 and (_norm if _norm is not None else 1.0) <= 1e-2)
     return {
         "shape": {"M": M, "N": N, "K": K, "TM": TM, "TN": TN},
         "seed": seed,

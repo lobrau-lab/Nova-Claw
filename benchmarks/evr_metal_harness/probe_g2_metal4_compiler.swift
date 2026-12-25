@@ -65,8 +65,10 @@ func probe() -> ProbeResult {
                     if (gid == 0) { out[0] = 1; }
                 }
                 """
-                // makeLibrary(source:options:) signature may vary by SDK; this is the intended capability check.
-                let lib = try compiler.makeLibrary(source: src, options: opts)
+                let libDesc = MTL4LibraryDescriptor()
+                libDesc.source = src
+                libDesc.options = opts
+                let lib = try compiler.makeLibrary(descriptor: libDesc)
                 mtl4NoopCompiled = !lib.functionNames.isEmpty
             }
         } catch {

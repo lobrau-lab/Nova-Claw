@@ -100,7 +100,9 @@ def _run_cmd(cmd: list[str], timeout: float = 5.0) -> Dict[str, Any]:
 
 
 def read_swap_used_mb() -> Optional[float]:
-    # parse vm.swapusage sysctl string
+    # vm.swapusage returns binary struct xsw_usage (32 bytes on macOS):
+    # uint64_t xsu_total, xsu_avail, xsu_used; uint32_t xsu_pagesize, xsu_encrypted.
+    import struct
     libc = _libc()
     sysctlbyname = libc.sysctlbyname
     sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
@@ -108,22 +110,14 @@ def read_swap_used_mb() -> Optional[float]:
     size = ctypes.c_size_t(0)
     name = b"vm.swapusage"
     rc = sysctlbyname(name, None, ctypes.byref(size), None, 0)
-    if rc != 0 or size.value == 0:
+    if rc != 0 or size.value < 24:
         return None
     buf = ctypes.create_string_buffer(size.value)
     rc = sysctlbyname(name, buf, ctypes.byref(size), None, 0)
-    if rc != 0:
+    if rc != 0 or size.value < 24:
         return None
-    s = buf.value.decode("utf-8", "replace")
-    # example: total = 3072.00M  used = 2140.31M  free = 931.69M  (encrypted)
-    import re
-    m = re.search(r"used\s*=\s*([0-9.]+)M", s)
-    if m:
-        return float(m.group(1))
-    m = re.search(r"used\s*=\s*([0-9.]+)G", s)
-    if m:
-        return float(m.group(1)) * 1024.0
-    return None
+    _total, _avail, used = struct.unpack("<QQQ", buf.raw[:24])
+    return float(used) / (1024.0 * 1024.0)
 
 
 def read_thermal_struct() -> Dict[str, Any]:
