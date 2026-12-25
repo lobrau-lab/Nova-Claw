@@ -169,6 +169,13 @@ def run_live(args: argparse.Namespace, manifest: Dict[str, Any]) -> Dict[str, An
                 from mlx_vlm.models.cache import make_prompt_cache  # type: ignore
             except Exception:
                 make_prompt_cache = None
+            # mlx_vlm 0.7.11 prefix reuse + cached_tokens accounting requires
+            # prompt_cache_state (PromptCacheState), not a raw prompt_cache list:
+            # dispatch.stream_generate only sets reused_prefix_len on that path.
+            try:
+                from mlx_vlm.generate.common import PromptCacheState  # type: ignore
+            except Exception:
+                PromptCacheState = None
 
             try:
                 mx.set_cache_limit(2 * 1024**3)
@@ -178,7 +185,7 @@ def run_live(args: argparse.Namespace, manifest: Dict[str, Any]) -> Dict[str, An
             model, processor = vlm_load(args.model)
             tokenizer = getattr(processor, "tokenizer", processor)
 
-            def run_turn(prompt: str, max_tokens: int, prompt_cache: Any = None) -> Dict[str, Any]:
+            def run_turn(prompt: str, max_tokens: int, prompt_cache_state: Any = None) -> Dict[str, Any]:
                 start = time.perf_counter()
                 # mlx_vlm.generate returns GenerationResult(text, prompt_tokens, generation_tokens, ...)
                 # For TTFT we approximate from total timing when streaming hooks unavailable.
@@ -191,8 +198,8 @@ def run_live(args: argparse.Namespace, manifest: Dict[str, Any]) -> Dict[str, An
                     temperature=0.0,
                     verbose=False,
                 )
-                if prompt_cache is not None:
-                    gen_kwargs["prompt_cache"] = prompt_cache
+                if prompt_cache_state is not None:
+                    gen_kwargs["prompt_cache_state"] = prompt_cache_state
                 first_t = None
                 out = vlm_generate(**gen_kwargs)
                 end = time.perf_counter()
@@ -204,10 +211,12 @@ def run_live(args: argparse.Namespace, manifest: Dict[str, Any]) -> Dict[str, An
                 cached_tokens = getattr(out, "prompt_cache_tokens", None)
                 if cached_tokens is None:
                     cached_tokens = getattr(out, "cached_tokens", None)
-                # best-effort TTFT: if prompt_tokens and timing available we cannot know first token; leave null.
+                # TTFT has no direct field/timestamp in GenerationResult; leave null.
+                # prompt_tps is measured by mlx_vlm up to first token: report as prefill rate.
+                _ptps = getattr(out, "prompt_tps", None)
                 metrics = {
                     "ttft_ms": None,
-                    "prefill_tok_s": None,
+                    "prefill_tok_s": float(_ptps) if _ptps else None,
                     "decode_tok_s": (gen_tokens / (end - start)) if (end > start and gen_tokens > 0) else None,
                     "wall_s": end - start,
                     "text": text,
@@ -218,24 +227,19 @@ def run_live(args: argparse.Namespace, manifest: Dict[str, Any]) -> Dict[str, An
                 }
                 return metrics
 
-            prompt1 = "Reply with exactly: OK"
+            prompt1 = ("Please read the following instructions carefully and then reply with exactly: OK. " * 6)
             prompt2 = prompt1 + "\nNow reply with exactly: OK2"
             max_tokens = args.max_tokens
 
             # warmup
             _ = vlm_generate(model=model, processor=processor, prompt="Say hi.", max_tokens=4, temperature=0.0, verbose=False)
 
-            prompt_cache = None
-            if make_prompt_cache is not None:
-                try:
-                    prompt_cache = make_prompt_cache(model)
-                except Exception:
-                    prompt_cache = None
+            prompt_cache_state = PromptCacheState() if PromptCacheState is not None else None
 
-            turn1 = run_turn(prompt1, max_tokens=max_tokens, prompt_cache=prompt_cache)
+            turn1 = run_turn(prompt1, max_tokens=max_tokens, prompt_cache_state=prompt_cache_state)
             if abort_event.is_set():
                 raise RuntimeError(f"aborted: {mon.snapshot().get('abort_reason')}")
-            turn2 = run_turn(prompt2, max_tokens=max_tokens, prompt_cache=prompt_cache)
+            turn2 = run_turn(prompt2, max_tokens=max_tokens, prompt_cache_state=prompt_cache_state)
             if abort_event.is_set():
                 raise RuntimeError(f"aborted: {mon.snapshot().get('abort_reason')}")
 
