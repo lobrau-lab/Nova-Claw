@@ -192,8 +192,15 @@ class NovaVoiceAssistant:
             self.codebase_assessor = CodebaseAssessor()
 
     def reset_history(self) -> None:
+        import uuid
+
         self.history = []
         self._last_turn_tools = []
+        new_sid = f"nova:{uuid.uuid4().hex[:12]}"
+        if hasattr(self, "residency") and self.residency is not None:
+            self.residency.session_id = new_sid
+        if hasattr(self, "telemetry") and self.telemetry is not None:
+            self.telemetry.session_id = new_sid
         if hasattr(self, "memory_manager") and hasattr(self.memory_manager, "save_short_term_pool"):
             self.memory_manager.save_short_term_pool([])
         if hasattr(self, "session_logger") and self.session_logger is not None:
