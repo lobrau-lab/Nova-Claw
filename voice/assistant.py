@@ -168,6 +168,8 @@ class NovaVoiceAssistant:
         self.repeat_escalator = RepeatEscalator()
         self.improvement_telemetry = ImprovementTelemetry()
         self.session_logger = MarkdownSessionLogger()
+        from core.bg_hygiene import NovaBackgroundHygiene
+        self.bg_hygiene = NovaBackgroundHygiene(memory_store=self.memory)
         self._register_default_skills()
 
     def _ensure_cognitive_components(self) -> None:
@@ -205,6 +207,8 @@ class NovaVoiceAssistant:
             self.memory_manager.save_short_term_pool([])
         if hasattr(self, "session_logger") and self.session_logger is not None:
             self.session_logger.start_new_session()
+        if hasattr(self, "bg_hygiene") and self.bg_hygiene is not None:
+            self.bg_hygiene.reset_session()
 
     def get_agent_card(self) -> Dict[str, Any]:
         """Returns the Google A2A-compliant AgentCard (/.well-known/agent.json)."""
@@ -2769,6 +2773,20 @@ class NovaVoiceAssistant:
                     success=False,
                 )
             self.memory.add_memory(f"User asked: {user_text}. Nova responded: {final_content[:150]}", category="conversation")
+
+        if hasattr(self, "bg_hygiene") and self.bg_hygiene is not None:
+            try:
+                bg_sid = getattr(getattr(self, "residency", None), "session_id", None) or "default"
+                bg_trace = (self.last_stats or {}).get("trace_id") if isinstance(self.last_stats, dict) else None
+                self.bg_hygiene.schedule_post_turn(
+                    user_text=user_text,
+                    assistant_text=final_content,
+                    history=list(self.history),
+                    session_id=bg_sid,
+                    trace_id=bg_trace,
+                )
+            except Exception:
+                pass
 
         if voice_output and final_content and hasattr(self, "tts"):
             self.tts.speak(final_content)
