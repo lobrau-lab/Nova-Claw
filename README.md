@@ -180,10 +180,11 @@ Inside `nova.py hud` (supports Up/Down command history with draft preservation a
 | `NOVA_MAX_AGENT_STEPS` | `95` | Max agent loop steps before checkpointing and pausing |
 | `NOVA_COMMAND_TIMEOUT_SECONDS` | `114` | Default shell command timeout (max `1800`) |
 
-## Licensing & Privacy
+## License, Credits & Privacy
 
+- **License:** Free and open source under the **Apache License, Version 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+- **Credits & Acknowledgements:** See [`CREDITS.md`](CREDITS.md).
 - **Privacy ([`PRIVACY.md`](PRIVACY.md)):** 100% local-first execution with zero telemetry or cloud reporting.
-- **Commercial Licensing ([`MACOS_PACKAGING.md`](MACOS_PACKAGING.md)):** Offline Ed25519 license verification via `core/licensing.py` and `/license` in `claw-hud`, with zero feature gating.
 
 ## Testing & Verification
 
