@@ -603,6 +603,12 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
             "  /license                                        Show optional commercial license status\n"
             "  /status                                         Show RAM, model, lease & job status\n"
             "  /jobs                                           List recent governor jobs\n"
+            "  /define [--dict \"<name>\"] <word>                macOS Dictionary.app lookup (+ predictions)\n"
+            "  /thesaurus <word>                               Oxford Writer's Thesaurus lookup\n"
+            "  /webster <word>                                 Offline Webster's 1913 Unabridged lookup\n"
+            "  /wiki <term>                                    Wikipedia REST summary lookup\n"
+            "  /dicts                                          List active macOS & offline dictionaries\n"
+            "  /lookup-hud [query]                             Open native macOS SwiftUI Reference HUD\n"
             "  /clear, /new                                    Clear conversation history\n"
             "  /exit                                           Quit HUD"
         )
@@ -610,6 +616,54 @@ def handle_hud_command(agent, cmd: str, telemetry: Optional[dict] = None) -> Tup
         from core.licensing import verify_license
         lic = verify_license()
         return False, lic["display"]
+    if stripped == "/lookup-hud" or stripped.startswith("/lookup-hud "):
+        import subprocess
+
+        hud_bin = Path("/Users/tk/projects/NOVA/NOVA-SWIFT/.build/release/nova-lookup-hud")
+        debug_bin = Path("/Users/tk/projects/NOVA/NOVA-SWIFT/.build/debug/nova-lookup-hud")
+        target_bin = hud_bin if hud_bin.is_file() else (debug_bin if debug_bin.is_file() else None)
+        if target_bin is None:
+            return False, "SwiftUI Reference HUD binary not built yet (build with: cd /Users/tk/projects/NOVA/NOVA-SWIFT && swift build --product nova-lookup-hud)."
+        initial_q = stripped[11:].strip()
+        cmd = [str(target_bin)] + (["--query", initial_q] if initial_q else [])
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return False, "Launched native macOS SwiftUI Reference Lookup HUD."
+    if stripped == "/dicts" or any(
+        stripped == cmd or stripped.startswith(cmd + " ")
+        for cmd in ("/define", "/thesaurus", "/webster", "/wiki")
+    ):
+        evr_root = "/Users/tk/projects/evr-universe"
+        if evr_root not in sys.path:
+            sys.path.insert(0, evr_root)
+        try:
+            from evr.reference_lookup import format_result, get_default_lookup
+            from evr.term_predict import parse_dict_flag_and_query
+
+            ref = get_default_lookup()
+            if stripped == "/dicts":
+                dicts = ref.list_dictionaries()
+                return False, "\n".join(f"  • {d}" for d in dicts) if dicts else "(no active dictionaries)"
+            parts = stripped.split(None, 1)
+            cmd_name = parts[0].lstrip("/").lower()
+            query = parts[1].strip() if len(parts) > 1 else ""
+            if not query:
+                return False, f"Usage: /{cmd_name} <word or phrase>"
+            dict_filter = None
+            if cmd_name == "define":
+                dict_filter, query = parse_dict_flag_and_query(query)
+                if not query:
+                    return False, "Usage: /define [--dict \"<name>\"] <word or phrase>"
+            if cmd_name == "define":
+                res = ref.define(query, dict_name=dict_filter)
+            elif cmd_name == "thesaurus":
+                res = ref.thesaurus(query)
+            elif cmd_name == "webster":
+                res = ref.webster(query)
+            else:
+                res = ref.wiki(query)
+            return False, format_result(res)
+        except Exception as exc:
+            return False, f"Reference lookup unavailable: {exc}"
     if stripped in ("/clear", "/new"):
         agent.reset_history()
         try:

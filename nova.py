@@ -251,10 +251,21 @@ def cmd_model(action: str = "list", target: Optional[str] = None, backend: Optio
 
 
 def _read_repl_prompt(prompt_str: str = "\n\033[1;36m✦ claw>\033[0m ") -> str:
-    """Read a single or pasted multi-line prompt as ONE message (prevents paste chunk-splitting)."""
+    """Read a single or pasted multi-line prompt with live spelling-prediction hover box for /define /thesaurus /webster /wiki."""
     import select as _select
 
-    first = input(prompt_str)
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            evr_root = "/Users/tk/projects/evr-universe"
+            if evr_root not in sys.path:
+                sys.path.insert(0, evr_root)
+            from evr.term_predict import read_prompt_with_predictions
+
+            first = read_prompt_with_predictions(prompt_str)
+        except Exception:
+            first = input(prompt_str)
+    else:
+        first = input(prompt_str)
     lines = [first.replace("\x1b[200~", "").replace("\x1b[201~", "")]
     # If the user pasted a multi-line block, additional lines are already buffered on stdin.
     if sys.stdin.isatty():
