@@ -185,6 +185,7 @@ class StaticDecisionRouter:
         prompt: str,
         category: Optional[str] = None,
         controller: Optional[Any] = None,
+        allow_writes: bool = True,
     ) -> Dict[str, Any]:
         """
         Deterministic if/elif/else evaluation tree:
@@ -218,6 +219,8 @@ class StaticDecisionRouter:
             flags=re.IGNORECASE | re.DOTALL,
         )
         if note_match:
+            if not allow_writes:
+                return {"matched": False, "tokens_saved": 0, "response": ""}
             title = (note_match.group(1) or f"note_{int(time.time())}").strip()
             body = note_match.group(2).strip()
             saved_path = save_note_to_desktop(title=title, content=body)

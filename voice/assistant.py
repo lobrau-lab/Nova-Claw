@@ -164,6 +164,9 @@ class NovaVoiceAssistant:
         self.last_intent_assessment: Optional[Dict[str, Any]] = None
         self._active_advisory_risk_flags: List[str] = []
         self._last_turn_tools: List[Dict[str, Any]] = []
+        self.last_turn_failed = False
+        self._oneshot_turn = False
+        self._read_only_turn = False
         # Register standard built-in skills + OMP / Hermes / Desktop Note / App Takeover suite
         self.repeat_escalator = RepeatEscalator()
         self.improvement_telemetry = ImprovementTelemetry()
@@ -224,6 +227,61 @@ class NovaVoiceAssistant:
     @staticmethod
     def _casual_response(text: str) -> str:
         return "You're welcome!" if text.strip().lower().startswith(("thanks", "thank you")) else "Hello! I'm ready to help."
+
+    # Tools that only inspect state. Everything else is treated as side-effecting in --read-only.
+    _READ_ONLY_TOOL_NAMES = frozenset({
+        "read_file",
+        "verify_file",
+        "glob_files",
+        "grep_content",
+        "list_directory",
+        "memory_search",
+        "job_control",
+        "search_online",
+        "search_index",
+        "inspect_database",
+        "diagnose_ci",
+        "benchmark_models",
+        "code_review",
+        "spreadsheet_ops",
+        "obsidian_search",
+        "obsidian_read",
+        "discover_system_tools",
+        "mcp_list_tools",
+        "discover_audio_studios",
+        "probe_audio_file",
+        "self_inspect",
+        "fetch_url",
+        "assess_codebase",
+        "cognitive_cascade",
+        "list_research_categories",
+    })
+
+    _REAL_WORK_RE = re.compile(
+        r"\b(?:write|implement|draft|summarize|summary|debug|fix|refactor|create|"
+        r"generate|function|class|script|readme|plan|backup|launchd|edit|patch)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _looks_like_real_work_prompt(cls, text: str) -> bool:
+        """True for coding/repo/task prompts that must reach the model, not duel banter."""
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        if len(raw.split()) >= 12:
+            return True
+        return bool(cls._REAL_WORK_RE.search(raw))
+
+    @classmethod
+    def _filter_read_only_tools(cls, tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        kept: List[Dict[str, Any]] = []
+        for definition in tools or []:
+            fn_def = definition.get("function") if isinstance(definition, dict) else None
+            name = fn_def.get("name") if isinstance(fn_def, dict) else None
+            if name in cls._READ_ONLY_TOOL_NAMES:
+                kept.append(definition)
+        return kept
 
     @staticmethod
     def _unwrap_json_response(text: str) -> str:
@@ -1602,6 +1660,8 @@ class NovaVoiceAssistant:
         max_steps: Optional[int] = None,
         resume_task_id: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        oneshot: bool = False,
+        read_only: bool = False,
     ) -> str:
         """
         Executes an end-to-end user request with:
@@ -1613,6 +1673,9 @@ class NovaVoiceAssistant:
         5. Automatic Markdown session transcript logging (`nova-session-###.md`).
         """
         t0 = time.perf_counter()
+        self.last_turn_failed = False
+        self._oneshot_turn = bool(oneshot)
+        self._read_only_turn = bool(read_only)
         if not getattr(self, "_in_subtask", False):
             emitter = getattr(self, "telemetry_emitter", None)
             if emitter is None:
@@ -1633,6 +1696,8 @@ class NovaVoiceAssistant:
             max_steps=max_steps,
             resume_task_id=resume_task_id,
             cancel_event=cancel_event,
+            oneshot=oneshot,
+            read_only=read_only,
         )
         duration_ms = (time.perf_counter() - t0) * 1000.0
         model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "")
@@ -1671,6 +1736,8 @@ class NovaVoiceAssistant:
         max_steps: Optional[int] = None,
         resume_task_id: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        oneshot: bool = False,
+        read_only: bool = False,
     ) -> str:
         if not resume_task_id:
             stripped_cmd = (user_text or "").strip()
@@ -2085,7 +2152,13 @@ class NovaVoiceAssistant:
                 user_text = rest
                 duel_oneshot = True
 
-            duel_turn = bool((duel_mgr is not None and duel_mgr.active) or duel_oneshot)
+            # One-shot `ask` is a real task, not a duel game. Persisted `/duel on`
+            # must not intercept non-interactive prompts. Explicit `/duel <prompt>`
+            # still runs a duel turn. Interactive REPL keeps persisted duel mode,
+            # but real work prompts skip canned if-pack banter and go to the model.
+            persisted_duel = bool(duel_mgr is not None and duel_mgr.active and not oneshot)
+            duel_turn = bool(persisted_duel or duel_oneshot)
+            real_work_prompt = self._looks_like_real_work_prompt(user_text)
             repeat_esc = getattr(self, "repeat_escalator", None)
             repeat_force_llm = bool(
                 not duel_turn and repeat_esc is not None and repeat_esc.should_force_llm(user_text)
@@ -2116,7 +2189,11 @@ class NovaVoiceAssistant:
             static_router = getattr(self, "static_router", None)
             if not force_llm and static_router is not None:
                 t0_sr = time.perf_counter()
-                route_hit = static_router.evaluate(user_text, controller=getattr(self, "controller", None))
+                route_hit = static_router.evaluate(
+                    user_text,
+                    controller=getattr(self, "controller", None),
+                    allow_writes=not read_only,
+                )
                 if route_hit.get("matched"):
                     final_content = route_hit["response"]
                     if repeat_esc is not None and not duel_turn:
@@ -2139,7 +2216,7 @@ class NovaVoiceAssistant:
             # In Duel Mode, deterministic if-packs (including duel_conversational_pack.json) run BEFORE fuzzy semantic cache
             if not force_llm and duel_turn:
                 if_helpers = getattr(self, "if_helpers", None)
-                if if_helpers is not None:
+                if if_helpers is not None and not real_work_prompt:
                     t0_if = time.perf_counter()
                     if_hit = if_helpers.evaluate(user_text, allow_fallback=False)
                     if if_hit.matched:
@@ -2338,8 +2415,10 @@ class NovaVoiceAssistant:
                 tools = self.registry.select_definitions(user_text, intent=assessment.intent.value)
             else:
                 tools = self.registry.list_definitions()
+            if read_only:
+                tools = self._filter_read_only_tools(tools)
             if not tools:
-                if getattr(self, "_last_turn_tools", None) and len((user_text or "").split()) <= 8:
+                if (not read_only) and getattr(self, "_last_turn_tools", None) and len((user_text or "").split()) <= 8:
                     tools = list(self._last_turn_tools)
                 else:
                     self._last_turn_tools = []
@@ -2408,6 +2487,8 @@ class NovaVoiceAssistant:
                 tools = self.registry.select_definitions(user_text, intent=assessment.intent.value)
             else:
                 tools = self.registry.list_definitions()
+            if read_only:
+                tools = self._filter_read_only_tools(tools)
         guidance_suffix = f" Profile guidance: {profile.edit_guidance}"
         normalized_tools = []
         for definition in tools:
@@ -2458,11 +2539,22 @@ class NovaVoiceAssistant:
                 self.last_stats = {}
             except Exception as e:
                 if not config.ENABLE_OFFLINE_FALLBACK:
-                    task_store.update_status(task_id, "PAUSED")
-                    ans = (
-                        f"Nova model unavailable; the task is paused. Resume with `claw continue {task_id}`. "
-                        f"Error: {e}"
-                    )
+                    model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "unknown")
+                    if oneshot:
+                        task_store.update_status(task_id, "FAILED", failure_class="model_unavailable")
+                        task_store.clear_agent_checkpoint(task_id)
+                        self.last_turn_failed = True
+                        ans = (
+                            f"Error: model '{model_name}' could not answer this one-shot request. {e} "
+                            "Fix: run `claw model list`, then `claw model select <id>` "
+                            "or retry with `claw ask --model <id> \"...\"`."
+                        )
+                    else:
+                        task_store.update_status(task_id, "PAUSED")
+                        ans = (
+                            f"Nova model unavailable; the task is paused. Resume with `claw continue {task_id}`. "
+                            f"Error: {e}"
+                        )
                     if voice_output:
                         self.tts.speak(ans)
                     return ans
@@ -2485,11 +2577,22 @@ class NovaVoiceAssistant:
                     if if_hit is not None and if_hit.matched:
                         ans = f"{if_hit.response} (offline if-helper)"
                     else:
-                        task_store.update_status(task_id, "PAUSED")
-                        ans = (
-                            f"Nova encountered an issue and paused the task. Resume with `claw continue {task_id}`. "
-                            f"Error: {e}"
-                        )
+                        model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "unknown")
+                        if oneshot:
+                            task_store.update_status(task_id, "FAILED", failure_class="model_unavailable")
+                            task_store.clear_agent_checkpoint(task_id)
+                            self.last_turn_failed = True
+                            ans = (
+                                f"Error: model '{model_name}' could not answer this one-shot request. {e} "
+                                "Fix: run `claw model list`, then `claw model select <id>` "
+                                "or retry with `claw ask --model <id> \"...\"`."
+                            )
+                        else:
+                            task_store.update_status(task_id, "PAUSED")
+                            ans = (
+                                f"Nova encountered an issue and paused the task. Resume with `claw continue {task_id}`. "
+                                f"Error: {e}"
+                            )
                         if voice_output:
                             self.tts.speak(ans)
                         return ans
@@ -2556,7 +2659,12 @@ class NovaVoiceAssistant:
                     return "Task canceled."
                 print(f"  \033[1;33m⚡ [Tool]\033[0m \033[1;36m{fn_name}\033[0m({json.dumps(fn_args)[:100]})")
                 tool_t0 = time.perf_counter()
-                if fn_name == "run_terminal_command" and cancel_event:
+                if read_only and fn_name not in self._READ_ONLY_TOOL_NAMES:
+                    tool_res = (
+                        f"Error: tool '{fn_name}' is blocked in read-only mode. "
+                        "Re-run without `--read-only` if a file write or other side effect is required."
+                    )
+                elif fn_name == "run_terminal_command" and cancel_event:
                     tool_res = self._handle_terminal_command(cancel_event=cancel_event, **fn_args)
                 else:
                     tool_res = self.registry.execute(fn_name, fn_args, observer=self.memory.record_harness_trace)
@@ -2708,7 +2816,13 @@ class NovaVoiceAssistant:
                     task_completed=task_completed,
                 )
             _duel_active = (
-                (locals().get("duel_turn", False) or bool(getattr(getattr(self, "duel", None), "active", False)))
+                (
+                    locals().get("duel_turn", False)
+                    or (
+                        not oneshot
+                        and bool(getattr(getattr(self, "duel", None), "active", False))
+                    )
+                )
                 and not bool(locals().get("lookup_force_llm", False))
             )
             if _duel_active and getattr(self, "duel", None) is not None:

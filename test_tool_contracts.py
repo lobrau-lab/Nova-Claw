@@ -237,7 +237,7 @@ class ToolContractTests(unittest.TestCase):
                 {"role": "tool", "tool_call_id": call_id, "content": f"result-{index}"},
             ])
 
-        compacted = NovaVoiceAssistant._compact_task_messages(messages)
+        compacted = NovaVoiceAssistant._compact_task_messages(messages, keep_rounds=3)
         recent_calls = [
             call["id"]
             for message in compacted
