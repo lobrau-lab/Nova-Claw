@@ -324,6 +324,45 @@ class AskRegressionTests(unittest.TestCase):
             paused = [job for job in store.list_jobs(limit=20) if job["status"] == "PAUSED"]
             self.assertEqual(paused, [])
 
+    def test_oneshot_delegate_subtask_inherits_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
+            store = _isolate_assistant(assistant, tmp)
+            calls = {"n": 0}
+
+            def fake_chat(messages, tools=None, max_tokens=1024, temperature=0.2):
+                calls["n"] += 1
+                names = [(item.get("function") or {}).get("name") for item in (tools or [])]
+                if calls["n"] == 1:
+                    return {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "function": {
+                                    "name": "delegate_subtask",
+                                    "arguments": {"task": "Write a short backup plan", "max_steps": 1},
+                                },
+                            }],
+                        }
+                    }
+                if calls["n"] == 2:
+                    return {"message": {"content": "", "tool_calls": []}}
+                return {"message": {"content": "Parent finished after the subtask.", "tool_calls": []}}
+
+            assistant.residency.chat = fake_chat
+            answer = assistant.process_command(
+                "Delegate a backup plan",
+                voice_output=False,
+                oneshot=True,
+                max_steps=3,
+            )
+            self.assertTrue(assistant.last_turn_failed)
+            self.assertIn("Parent finished after the subtask.", answer)
+            paused = [job for job in store.list_jobs(limit=20) if job["status"] == "PAUSED"]
+            self.assertEqual(paused, [])
+
     def test_launcher_ask_help_and_model_skip_default_resolution(self):
         script = Path(__file__).resolve().parent.joinpath("scripts", "claw").read_text(encoding="utf-8")
         ask_block = script.split("\n  ask)\n", 1)[1].split("\n  status|", 1)[0]

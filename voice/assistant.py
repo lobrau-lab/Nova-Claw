@@ -1529,15 +1529,31 @@ class NovaVoiceAssistant:
         if not task or not task.strip():
             return "Error: task description is required."
         saved_history = list(self.history)
+        parent_oneshot = bool(getattr(self, "_oneshot_turn", False))
+        parent_read_only = bool(getattr(self, "_read_only_turn", False))
+        parent_failed = bool(getattr(self, "last_turn_failed", False))
         self._in_subtask = True
         try:
             self.history = []
             bounded_steps = max(1, min(int(max_steps), 8))
-            result = self.process_command(task.strip(), voice_output=False, max_steps=bounded_steps)
+            result = self.process_command(
+                task.strip(),
+                voice_output=False,
+                max_steps=bounded_steps,
+                oneshot=parent_oneshot,
+                read_only=parent_read_only,
+            )
+            nested_failed = bool(getattr(self, "last_turn_failed", False))
+            if nested_failed:
+                return f"Error: delegated subtask failed. {result}"
             return f"[Subtask Result]\n{result}"
         finally:
+            nested_failed = bool(getattr(self, "last_turn_failed", False))
             self.history = saved_history
             self._in_subtask = False
+            self._oneshot_turn = parent_oneshot
+            self._read_only_turn = parent_read_only
+            self.last_turn_failed = parent_failed or nested_failed
 
     def _handle_assess_codebase(self, path: str = ".") -> str:
         target = validate_workspace_path(Path(path).expanduser(), operation="list")
