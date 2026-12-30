@@ -1533,13 +1533,8 @@ class NovaVoiceAssistant:
         parent_read_only = bool(getattr(self, "_read_only_turn", False))
         parent_failed = bool(getattr(self, "last_turn_failed", False))
         store = getattr(getattr(self, "governor", None), "store", None)
-        before_ids = set()
-        if store is not None:
-            try:
-                before_ids = {job["job_id"] for job in store.list_jobs(limit=200)}
-            except Exception:
-                before_ids = set()
         nested_failed = False
+        self._subtask_task_id = None
         self._in_subtask = True
         try:
             self.history = []
@@ -1561,20 +1556,20 @@ class NovaVoiceAssistant:
                     result = f"Error: delegated subtask failed. {result}"
                 else:
                     result = f"[Subtask Result]\n{result}"
-            if nested_failed and store is not None:
+            nested_task_id = getattr(self, "_subtask_task_id", None)
+            if nested_failed and store is not None and nested_task_id:
                 try:
-                    for job in store.list_jobs(limit=200):
-                        if job["job_id"] in before_ids:
-                            continue
-                        if job.get("status") in {"RUNNING", "PAUSED", "RECOVERING"}:
-                            store.update_status(job["job_id"], "FAILED", failure_class="subtask_failed")
-                            store.clear_agent_checkpoint(job["job_id"])
+                    nested_job = store.get_job(nested_task_id)
+                    if nested_job and nested_job.get("status") in {"RUNNING", "PAUSED", "RECOVERING"}:
+                        store.update_status(nested_task_id, "FAILED", failure_class="subtask_failed")
+                        store.clear_agent_checkpoint(nested_task_id)
                 except Exception:
                     pass
             return result
         finally:
             self.history = saved_history
             self._in_subtask = False
+            self._subtask_task_id = None
             self._oneshot_turn = parent_oneshot
             self._read_only_turn = parent_read_only
             self.last_turn_failed = parent_failed or nested_failed
@@ -2525,6 +2520,8 @@ class NovaVoiceAssistant:
                 checkpoint=messages,
                 metadata={"read_only": True} if read_only else None,
             )
+            if getattr(self, "_in_subtask", False):
+                self._subtask_task_id = task_id
 
         if resume_task_id:
             if hasattr(self.registry, "select_definitions"):
@@ -2823,13 +2820,10 @@ class NovaVoiceAssistant:
                     violation_type="unverified_execution_claim",
                     reason="zero-tool or unexecuted prose tool claim detected by Nova-Claw guard",
                 )
-        if task_completed and getattr(self, "last_turn_failed", False):
+        if task_completed and oneshot and getattr(self, "last_turn_failed", False):
             task_completed = False
-            if oneshot:
-                task_store.update_status(task_id, "FAILED", failure_class="subtask_failed")
-                task_store.clear_agent_checkpoint(task_id)
-            else:
-                task_store.update_status(task_id, "PAUSED")
+            task_store.update_status(task_id, "FAILED", failure_class="subtask_failed")
+            task_store.clear_agent_checkpoint(task_id)
         elif task_completed:
             task_store.update_status(task_id, "COMPLETE")
             task_store.clear_agent_checkpoint(task_id)
@@ -2920,8 +2914,8 @@ class NovaVoiceAssistant:
             world_model=self.world_model,
         )
 
-        if getattr(self, "last_turn_failed", False):
-            final_status = "FAILED" if oneshot else "PAUSED"
+        if oneshot and getattr(self, "last_turn_failed", False):
+            final_status = "FAILED"
         else:
             final_status = "COMPLETE" if task_completed else "PAUSED"
         if hasattr(self, "last_a2a_envelope"):

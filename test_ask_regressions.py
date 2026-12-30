@@ -409,6 +409,46 @@ class AskRegressionTests(unittest.TestCase):
             self.assertEqual(parent["status"], "FAILED")
             self.assertFalse(any(job["status"] in {"PAUSED", "RUNNING"} for job in store.list_jobs(limit=20)))
 
+    def test_failed_subtask_does_not_fail_unrelated_running_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
+            store = _isolate_assistant(assistant, tmp)
+            other_id = store.create_agent_task(
+                "unrelated concurrent task",
+                checkpoint=[{"role": "user", "content": "unrelated concurrent task"}],
+            )
+            calls = {"n": 0}
+
+            def fake_chat(messages, tools=None, max_tokens=1024, temperature=0.2):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "function": {
+                                    "name": "delegate_subtask",
+                                    "arguments": {"task": "Write a short backup plan", "max_steps": 1},
+                                },
+                            }],
+                        }
+                    }
+                if calls["n"] == 2:
+                    return {"message": {"content": "", "tool_calls": []}}
+                return {"message": {"content": "Parent finished after the subtask.", "tool_calls": []}}
+
+            assistant.residency.chat = fake_chat
+            assistant.process_command(
+                "Delegate a backup plan",
+                voice_output=False,
+                oneshot=True,
+                max_steps=3,
+            )
+            self.assertEqual(store.get_job(other_id)["status"], "RUNNING")
+            self.assertIsNotNone(store.get_agent_checkpoint(other_id))
+
     def test_launcher_ask_help_and_model_skip_default_resolution(self):
         script = Path(__file__).resolve().parent.joinpath("scripts", "claw").read_text(encoding="utf-8")
         ask_block = script.split("\n  ask)\n", 1)[1].split("\n  status|", 1)[0]
