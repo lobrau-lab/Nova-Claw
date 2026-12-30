@@ -21,6 +21,67 @@ import urllib.request
 from typing import Dict, Any, Optional, List, Tuple, Callable
 import config
 
+_HARMONY_SPECIAL_RE = re.compile(r"<\|(?:start|end|return|call|channel|message|constrain)\|>")
+_HARMONY_COMMENTARY_RE = re.compile(
+    r"<\|channel\|>commentary\s+to=functions\.([A-Za-z0-9_]+)(?:[^<]*<\|constrain\|>\w+)?\s*<\|message\|>\s*(\{.*?\})(?:<\|call\|>|<\|end\|>|$)",
+    re.DOTALL,
+)
+
+
+def _extract_harmony_tool_calls(text: str) -> List[Dict[str, Any]]:
+    calls: List[Dict[str, Any]] = []
+    for name, raw_args in _HARMONY_COMMENTARY_RE.findall(text or ""):
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            calls.append({
+                "id": "",
+                "type": "function",
+                "function": {"name": name, "arguments": parsed},
+            })
+    return calls
+
+
+def _strip_harmony_channels(text: str) -> str:
+    """Keep the Harmony final channel; drop analysis, commentary wrappers, and assistantfinal leaks."""
+    if not text:
+        return text
+    cleaned = text
+    final_marker = "<|channel|>final<|message|>"
+    if final_marker in cleaned:
+        cleaned = cleaned.rsplit(final_marker, 1)[-1]
+        cleaned = re.split(r"<\|(?:return|end|start)\|>", cleaned, maxsplit=1)[0]
+    elif "<|channel|>analysis" in cleaned or "<|channel|>commentary" in cleaned:
+        cleaned = re.sub(
+            r"<\|channel\|>analysis(?:<\|message\|>)?.*?(?:<\|end\|>|$)",
+            "",
+            cleaned,
+            flags=re.DOTALL,
+        )
+        cleaned = re.sub(
+            r"(?:<\|start\|>assistant)?<\|channel\|>commentary.*?(?:<\|call\|>|<\|end\|>|$)",
+            "",
+            cleaned,
+            flags=re.DOTALL,
+        )
+    elif "assistantfinal" in cleaned:
+        cleaned = cleaned.rsplit("assistantfinal", 1)[-1]
+        if cleaned.startswith("|json"):
+            cleaned = cleaned[5:]
+        cleaned = cleaned.strip()
+        if cleaned.startswith("{"):
+            try:
+                obj = json.loads(cleaned)
+            except json.JSONDecodeError:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("response"), str):
+                cleaned = obj["response"]
+    else:
+        return text
+    return _HARMONY_SPECIAL_RE.sub("", cleaned).strip()
+
 
 def _optional_metal_lease(op_name: str):
     try:
@@ -367,6 +428,8 @@ class ModelResidencyManager:
         )
         started = time.time()
         req_timeout = int(os.getenv("NOVA_OMLX_TIMEOUT", "300"))
+        if config.is_grok_model_id(self.model_name) and not os.getenv("NOVA_OMLX_TIMEOUT"):
+            req_timeout = 3600
         try:
             with urllib.request.urlopen(request, timeout=req_timeout) as response:
                 ctype = str(getattr(response, "headers", {}).get("Content-Type", "") or "").lower()
@@ -420,8 +483,10 @@ class ModelResidencyManager:
             if isinstance(arguments, str):
                 try:
                     arguments = json.loads(arguments)
-                except json.JSONDecodeError:
-                    arguments = {}
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        f"EVR Universe returned invalid tool-call arguments for '{function.get('name', '')}'"
+                    ) from exc
             tool_calls.append({
                 "id": call.get("id", ""),
                 "type": "function",
@@ -434,9 +499,13 @@ class ModelResidencyManager:
         content = message.get("content", "") or ""
         if not tool_calls and content:
             extracted = self._extract_tool_calls(content)
+            if not extracted:
+                extracted = _extract_harmony_tool_calls(content)
             if extracted:
                 tool_calls = extracted
                 content = ""
+        if content:
+            content = _strip_harmony_channels(content)
         if not tool_calls and not content:
             raise RuntimeError(
                 f"EVR Universe returned an empty assistant message for model '{self.model_name}'"

@@ -179,9 +179,11 @@ def handle_settings_command(agent, arg: str = "") -> str:
         return f"Updated context window -> {n:,} tokens (active immediately)."
     if key in ("max_tokens", "tokens"):
         try:
-            n = max(128, min(int(val), 32768))
+            ceiling = 128000 if config.is_grok_model_id(os.getenv("NOVA_OMLX_MODEL") or config.DEFAULT_MODEL) else 32768
+            n = max(128, min(int(val), ceiling))
         except ValueError:
-            return "Error: max_tokens must be an integer between 128 and 32768."
+            ceiling = 128000 if config.is_grok_model_id(os.getenv("NOVA_OMLX_MODEL") or config.DEFAULT_MODEL) else 32768
+            return f"Error: max_tokens must be an integer between 128 and {ceiling}."
         os.environ["NOVA_EVR_MAX_TOKENS"] = str(n)
         os.environ["NOVA_AUTO_MAX_TOKENS"] = str(n)
         return f"Updated max_tokens -> {n}."

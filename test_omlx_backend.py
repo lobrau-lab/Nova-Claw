@@ -73,6 +73,16 @@ class OmlxBackendTests(unittest.TestCase):
         if config.OMLX_API_KEY:
             self.assertNotIn(config.OMLX_API_KEY, request.data.decode())
 
+    @patch("core.residency.urllib.request.urlopen", return_value=FakeResponse())
+    def test_grok_chat_uses_hour_timeout(self, urlopen):
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "omlx"
+        manager.model_name = "spacexsi/grok-4.7"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NOVA_OMLX_TIMEOUT", None)
+            manager._chat_omlx([{"role": "user", "content": "hi"}], None, 128000, 0.2)
+        self.assertEqual(urlopen.call_args.kwargs.get("timeout"), 3600)
+
     def test_probe_omlx_status_classifies_http_and_transport_states(self):
         import io
         import urllib.error
@@ -191,6 +201,81 @@ class OmlxBackendTests(unittest.TestCase):
             st = manager._probe_omlx_status()
         self.assertEqual(st["status"], "available")
         self.assertEqual(st["model"], "evr-local")
+
+    def test_invalid_tool_arguments_are_rejected(self):
+        class BadArgsResponse(FakeResponse):
+            def read(self):
+                return json.dumps({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": "{not-json",
+                                },
+                            }],
+                        },
+                    }],
+                }).encode()
+
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "omlx"
+        manager.model_name = config.DEFAULT_MODEL
+        with patch("core.residency.urllib.request.urlopen", return_value=BadArgsResponse()):
+            with self.assertRaises(RuntimeError) as ctx:
+                manager._chat_omlx(
+                    [{"role": "user", "content": "read the file"}],
+                    [{"type": "function", "function": {"name": "read_file"}}],
+                    100,
+                    0.2,
+                )
+        self.assertIn("invalid tool-call arguments", str(ctx.exception))
+
+    def test_harmony_channels_are_stripped_from_chat_replies(self):
+        from core.residency import _extract_harmony_tool_calls, _strip_harmony_channels
+
+        raw = (
+            "<|channel|>analysis<|message|>thinking...<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>Hello cleanly!<|return|>"
+        )
+        self.assertEqual(_strip_harmony_channels(raw), "Hello cleanly!")
+        self.assertEqual(
+            _strip_harmony_channels("Need to answer politely.assistantfinalHey! I’m all set."),
+            "Hey! I’m all set.",
+        )
+
+        tool_raw = (
+            "<|channel|>analysis<|message|>Let us list.<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.run_terminal_command "
+            "<|constrain|>json<|message|>{\"command\":\"ls -la\"}"
+        )
+        calls = _extract_harmony_tool_calls(tool_raw)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "run_terminal_command")
+        self.assertEqual(calls[0]["function"]["arguments"], {"command": "ls -la"})
+
+        class HarmonyResponse(FakeResponse):
+            def read(self):
+                return json.dumps({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": raw,
+                        },
+                    }],
+                }).encode()
+
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "omlx"
+        manager.model_name = config.DEFAULT_MODEL
+        with patch("core.residency.urllib.request.urlopen", return_value=HarmonyResponse()):
+            result = manager._chat_omlx([{"role": "user", "content": "hi"}], None, 100, 0.2)
+        self.assertEqual(result["message"]["content"], "Hello cleanly!")
+        self.assertNotIn("<|channel|>", result["message"]["content"])
 
 
 if __name__ == "__main__":

@@ -90,9 +90,10 @@ Nova-Claw is **EVR-native**. The only supported inference backend is `omlx` (`NO
 
 | Key | Server model ID | Max tokens | Notes |
 |---|---|---|---|
-| `evr-auto` (default) | `evr/auto` | `32` | Server-side router model |
+| `evr-auto` (default) | `evr/auto` | `512` | Server-side router model |
 | `evr-chat` | `evr/evr-model-a-chat` | `512` | Chat / general |
 | `evr-code` | `evr/evr-model-b-code` | `2048` | Coding, bounded by `min(budget, context/32k)` at runtime |
+| `spacexsi/grok-4.7` | `spacexsi/grok-4.7` | `128000` | Optional remote Grok; select explicitly, 3600s timeout |
 
 Archived `qwen`, `gemma`, `deepseek`, `gpt-oss` catalog entries remain visible in `claw model list` for reference but `claw model select` refuses them.
 

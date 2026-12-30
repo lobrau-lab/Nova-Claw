@@ -125,7 +125,7 @@ KV_CACHE_MAX_BYTES = int(MAX_SAFE_RAM_MB * (0.25 * STRICTNESS_FACTOR) * 1024 * 1
 
 # Curated Model Catalog for Choice, Download & Auto-Tuning
 def _evr_max_tokens(default: int, *, floor: int = 1, ceiling: Optional[int] = None) -> int:
-    """Per-model EVR generation budget. NOVA_EVR_MAX_TOKENS overrides all non-router models."""
+    """Per-model EVR generation budget. NOVA_EVR_MAX_TOKENS overrides catalog defaults."""
     raw = os.getenv("NOVA_EVR_MAX_TOKENS")
     value = default
     if raw not in (None, ""):
@@ -286,7 +286,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "router_only": True,
         "temperature": 0.4,
         "top_p": 0.95,
-        "max_tokens": _evr_max_tokens(32, floor=8, ceiling=32),
+        "max_tokens": _evr_max_tokens(512),
         "max_context_tokens": 32768,
         "kv_slots": 8,
         "enable_thinking": False,
@@ -358,6 +358,23 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "required_memory_mb": 16000,
         "description": "GPT-OSS 20B — structured tool use, coding, and local distillation teacher.",
     },
+    "spacexsi/grok-4.7": {
+        "family": "grok",
+        "variant": "grok-4.7",
+        "repo_id": "spacexsi/grok-4.7",
+        "omlx_id": "spacexsi/grok-4.7",
+        "aliases": ["grok", "grok-4.7", "spacexsi/grok-4.7", "spacexsi/grok"],
+        "backend": "omlx",
+        "temperature": 0.3,
+        "top_p": 0.95,
+        "max_tokens": _evr_max_tokens(128000),
+        "max_context_tokens": 500000,
+        "kv_slots": 8,
+        "enable_thinking": True,
+        "capabilities": ["coding", "tools", "reasoning", "system"],
+        "required_memory_mb": 0,
+        "description": "SpaceXSI Grok 4.7 via evrd Responses API (500K ctx). Select explicitly; local models stay the default.",
+    },
 }
 
 def _local_omlx_api_key() -> str:
@@ -386,6 +403,11 @@ def normalize_backend(value: Optional[str] = None) -> str:
     return candidate
 
 
+def is_grok_model_id(model_name: Optional[str]) -> bool:
+    low = str(model_name or "").strip().lower()
+    return low.startswith("spacexsi/") or "grok" in low
+
+
 def is_evr_model_id(model_name: Optional[str]) -> bool:
     """True when a persisted model id belongs to the EVR Universe namespace."""
     low = str(model_name or "").strip().lower()
@@ -394,6 +416,7 @@ def is_evr_model_id(model_name: Optional[str]) -> bool:
         or low.startswith("evr/")
         or low.startswith("evr:")
         or low.startswith("evr-qwen:")
+        or is_grok_model_id(low)
     )
 
 

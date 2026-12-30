@@ -115,6 +115,23 @@ _PROFILES: Dict[str, HarnessProfile] = {
         tool_call_format="json",
         recommended_backend="mlx",
     ),
+    "grok": HarnessProfile(
+        family="grok",
+        edit_format="str_replace",
+        prompt_suffix=(
+            "Use tools deliberately, keep tool arguments valid JSON, and verify every file modification. "
+            "Save notes and text outputs to ~/Desktop/DeepClaw_Notes."
+        ),
+        edit_guidance="Read the file first. Replace one exact, unique block; if it fails, re-read and retry with a smaller anchored block.",
+        temperature=0.30,
+        top_p=0.95,
+        max_tokens=128000,
+        max_context_tokens=500000,
+        kv_cache_slots=8,
+        enable_thinking=True,
+        tool_call_format="json",
+        recommended_backend="omlx",
+    ),
     "evr": HarnessProfile(
         family="evr",
         edit_format="str_replace",
@@ -168,6 +185,8 @@ def detect_model_family(model_name: str) -> str:
     combined = f"{raw} {name}"
     if any(k in combined for k in ("gpt-oss", "get-oss", "gpt_oss", "get_oss", "openai-oss")):
         return "gpt-oss"
+    if "grok" in combined or raw.startswith("spacexsi/"):
+        return "grok"
     if "deepseek" in combined or re_fullmatch_r1(combined):
         return "deepseek"
     if "gemma" in combined:
@@ -200,6 +219,8 @@ def get_harness_profile(model_name: str) -> HarnessProfile:
             break
     if entry is None:
         entry = config.MODEL_CATALOG.get(family)
+        if entry is None and family == "grok":
+            entry = config.MODEL_CATALOG.get("spacexsi/grok-4.7")
     if not entry:
         return profile
     overrides = {

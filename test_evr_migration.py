@@ -40,13 +40,22 @@ class EvrMigrationTests(unittest.TestCase):
                  patch.dict(os.environ, {"NOVA_IGNORE_MODEL_STATE": "1"}, clear=True):
                 self.assertEqual(config._resolve_default_model(), "evr/auto")
 
+            state.write_text('{"model_name": "spacexsi/grok-4.7", "backend": "omlx"}')
+            with patch.object(config, "MODEL_STATE_PATH", state), \
+                 patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(config._resolve_default_model(), "spacexsi/grok-4.7")
+
     def test_per_model_token_budgets(self):
-        self.assertEqual(config.MODEL_CATALOG["evr-auto"]["max_tokens"], 32)
+        self.assertEqual(config.MODEL_CATALOG["evr-auto"]["max_tokens"], 512)
         self.assertEqual(config.MODEL_CATALOG["evr-chat"]["max_tokens"], 512)
         self.assertEqual(config.MODEL_CATALOG["evr-code"]["max_tokens"], 2048)
         self.assertEqual(get_harness_profile("evr/evr-model-b-code").max_tokens, 2048)
         # Unknown EVR model falls back to the EVR family budget, never the global 32.
         self.assertEqual(get_harness_profile("evr/some-new-model").max_tokens, 512)
+        self.assertEqual(get_harness_profile("spacexsi/grok-4.7").max_tokens, 128000)
+        self.assertEqual(get_harness_profile("spacexsi/grok-4.7").max_context_tokens, 500000)
+        self.assertTrue(config.is_evr_model_id("spacexsi/grok-4.7"))
+        self.assertEqual(config.DEFAULT_EVR_MODEL, "evr/auto")
 
     def test_select_and_tune_rejects_archived_catalog_runtime(self):
         self.assertTrue(config.MODEL_CATALOG["evr-auto"].get("router_only"))
