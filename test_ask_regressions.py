@@ -360,8 +360,54 @@ class AskRegressionTests(unittest.TestCase):
             )
             self.assertTrue(assistant.last_turn_failed)
             self.assertIn("Parent finished after the subtask.", answer)
-            paused = [job for job in store.list_jobs(limit=20) if job["status"] == "PAUSED"]
-            self.assertEqual(paused, [])
+            jobs = store.list_jobs(limit=20)
+            self.assertFalse(any(job["status"] == "PAUSED" for job in jobs))
+            parent = next(job for job in jobs if job["command"] == "Delegate a backup plan")
+            self.assertEqual(parent["status"], "FAILED")
+
+    def test_oneshot_delegate_subtask_exception_fails_parent(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
+            store = _isolate_assistant(assistant, tmp)
+            calls = {"n": 0}
+            original = assistant.process_command
+
+            def wrapped(user_text, *args, **kwargs):
+                if getattr(assistant, "_in_subtask", False):
+                    raise RuntimeError("nested boom")
+                return original(user_text, *args, **kwargs)
+
+            def fake_chat(messages, tools=None, max_tokens=1024, temperature=0.2):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "function": {
+                                    "name": "delegate_subtask",
+                                    "arguments": {"task": "Write a short backup plan"},
+                                },
+                            }],
+                        }
+                    }
+                return {"message": {"content": "Parent continued after the exception.", "tool_calls": []}}
+
+            assistant.process_command = wrapped
+            assistant.residency.chat = fake_chat
+            answer = assistant.process_command(
+                "Delegate a backup plan",
+                voice_output=False,
+                oneshot=True,
+                max_steps=3,
+            )
+            self.assertTrue(assistant.last_turn_failed)
+            self.assertIn("Parent continued after the exception.", answer)
+            parent = next(job for job in store.list_jobs(limit=20) if job["command"] == "Delegate a backup plan")
+            self.assertEqual(parent["status"], "FAILED")
+            self.assertFalse(any(job["status"] in {"PAUSED", "RUNNING"} for job in store.list_jobs(limit=20)))
 
     def test_launcher_ask_help_and_model_skip_default_resolution(self):
         script = Path(__file__).resolve().parent.joinpath("scripts", "claw").read_text(encoding="utf-8")
