@@ -169,12 +169,16 @@ def cmd_status():
 
 def cmd_ask(prompt: str, voice: bool = True, args: Optional[argparse.Namespace] = None):
     assistant = _build_assistant_from_args(args) if args else NovaVoiceAssistant()
+    read_only = bool(getattr(args, "read_only", False)) if args is not None else False
     print(f"\n\033[1;34mUser:\033[0m {prompt}")
-    ans = assistant.process_command(prompt, voice_output=voice)
+    ans = assistant.process_command(prompt, voice_output=voice, oneshot=True, read_only=read_only)
     try:
         save_last_run_defaults(last_input=prompt, last_output=ans)
     except Exception:
         pass
+    if getattr(assistant, "last_turn_failed", False):
+        print(ans, file=sys.stderr)
+        raise SystemExit(1)
     st = assistant.last_stats
     if st.get("tokens_per_sec"):
         print(f"  \033[90m[{st.get('eval_count', 0)} gen tok @ {st['tokens_per_sec']} tok/s · KV cached {st.get('cached_tokens', 0)}/{st.get('prompt_tokens', 0)} · {st.get('duration_sec', 0)}s]\033[0m")
@@ -792,10 +796,23 @@ def main():
     jobs_p.add_argument("--status", type=str, default=None)
     jobs_p.add_argument("--limit", type=int, default=50)
 
-    ask_p = subparsers.add_parser("ask", help="Send a command or prompt")
+    ask_p = subparsers.add_parser(
+        "ask",
+        help="Send a one-shot command or prompt (non-zero exit if the model cannot answer)",
+        description=(
+            "Send a one-shot prompt. Exits non-zero and prints the error on stderr "
+            "if the selected model cannot answer. Use --read-only to block file writes "
+            "and other side-effecting tools."
+        ),
+    )
     ask_p.add_argument("query", type=str, help="Text instruction for Nova")
     ask_p.add_argument("--voice", action="store_true", help="Enable spoken voice output")
     ask_p.add_argument("--no-voice", action="store_true", help=argparse.SUPPRESS)
+    ask_p.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Answer without file writes or other side-effecting tools (read-only tools still allowed)",
+    )
     _add_shared_runtime_flags(ask_p)
 
     continue_p = subparsers.add_parser("continue", help="Resume a paused or interrupted agent task")

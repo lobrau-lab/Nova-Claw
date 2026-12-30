@@ -84,6 +84,22 @@ start_evr_universal() {
   fi
 }
 
+resolve_claw_model() {
+  # Precedence: existing NOVA_MODEL, then saved ~/.deepclaw/model_state.json,
+  # then a chat model evrd actually lists at /v1/models. Do not invent evr-local.
+  if [ -n "${NOVA_MODEL:-}" ]; then
+    export NOVA_MODEL
+    return 0
+  fi
+  resolved="$(CDPATH= cd -- "$NOVA_HOME" && "$PY" -c 'import config; print(config.resolve_launcher_model())')"
+  if [ -z "$resolved" ]; then
+    echo "Nova-Claw: no NOVA_MODEL, no saved model state, and evrd listed no chat models at $EVR_URL/v1/models." >&2
+    echo "Fix: export NOVA_MODEL=<id>, run 'claw model select <id>', or start EVR Universe with a loaded model." >&2
+    return 1
+  fi
+  export NOVA_MODEL="$resolved"
+}
+
 if [ "$#" -eq 0 ]; then
   start_evr_universal
   export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
@@ -97,7 +113,7 @@ case "$1" in
     shift
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
+    resolve_claw_model
     export OMLX_URL="$EVR_URL"
     exec "$PY" "$NOVA_HOME/nova.py" ask "Use memory_search to find: $*" --no-voice
     ;;
@@ -105,7 +121,7 @@ case "$1" in
     shift
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
+    resolve_claw_model
     export OMLX_URL="$EVR_URL"
     exec "$PY" "$NOVA_HOME/nova.py" continue "$@"
     ;;
@@ -123,9 +139,28 @@ case "$1" in
     exec "$PY" "$NOVA_HOME/nova.py" pick-launch "$MODE" "$@"
     ;;
   ask)
+    for arg in "$@"; do
+      case "$arg" in
+        --help|-h)
+          exec "$PY" "$NOVA_HOME/nova.py" "$@"
+          ;;
+      esac
+    done
     start_evr_universal
     export NOVA_MODEL_BACKEND="${NOVA_MODEL_BACKEND:-omlx}"
-    export NOVA_MODEL="${NOVA_MODEL:-${EVR_DEFAULT_MODEL:-evr-local}}"
+    has_model_flag=0
+    for arg in "$@"; do
+      case "$arg" in
+        --model|--model=*)
+          has_model_flag=1
+          ;;
+      esac
+    done
+    # `--model` is applied by nova.py; do not fail closed on default resolution first.
+    if [ "$has_model_flag" -eq 0 ]; then
+      resolve_claw_model
+    fi
+    # A rejected model fails closed with a non-zero exit instead of silently substituting another id.
     exec "$PY" "$NOVA_HOME/nova.py" "$@"
     ;;
   status|clean|doctor|live|train|benchmark|agent-card|serve-a2a|jobs|model|download-model|note|discard-task|onboard|obsidian|outbox|config|tools|mcp|self-check|minutes|pick-launch|--help|-h|--api-version)

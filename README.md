@@ -118,6 +118,11 @@ venv/bin/python nova.py status
 # Non-interactive single prompt (use a non-casual prompt to exercise LLM inference)
 venv/bin/python nova.py ask "summarize the current repo status in one sentence"
 
+# Text-only / no side effects: block file writes, shell, notes, and other mutating tools
+venv/bin/python nova.py ask --read-only "Draft a 5-step backup plan. Answer in text only."
+
+`claw ask` is one-shot: persisted Duel Mode does not intercept real prompts (use `/duel` explicitly). If the selected model cannot answer, `ask` prints a clear error on stderr, exits non-zero, and does not leave a paused job. Model precedence is: existing `NOVA_MODEL`, then saved `~/.deepclaw/model_state.json` (including non-EVR ids such as `mlx-community/gpt-oss-20b-MXFP4-Q8`), then a chat model evrd lists at `/v1/models`. `--model` overrides that selection for one invocation.
+
 # Launch Mission Control HUD
 venv/bin/python nova.py hud
 
@@ -200,7 +205,7 @@ venv/bin/python -m unittest \
   test_computer_control test_config_import test_evr_migration test_evr_provider \
   test_execution_safety test_index_store test_job_store test_launchd test_licensing \
   test_local_dev_suite test_memory_compactor test_memory_manager test_model_router \
-  test_nova_cli test_omlx_backend test_onboard_and_obsidian test_research_storage \
+  test_nova_cli test_ask_regressions test_omlx_backend test_onboard_and_obsidian test_research_storage \
   test_tool_contracts test_upgrades test_voice_and_models
 
 # Acceptance suite (12 checks)

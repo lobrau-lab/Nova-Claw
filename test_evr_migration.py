@@ -45,6 +45,16 @@ class EvrMigrationTests(unittest.TestCase):
                  patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(config._resolve_default_model(), "spacexsi/grok-4.7")
 
+            state.write_text(
+                '{"model_name": "mlx-community/gpt-oss-20b-MXFP4-Q8", "backend": "omlx"}'
+            )
+            with patch.object(config, "MODEL_STATE_PATH", state), \
+                 patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    config._resolve_default_model(),
+                    "mlx-community/gpt-oss-20b-MXFP4-Q8",
+                )
+
     def test_per_model_token_budgets(self):
         self.assertEqual(config.MODEL_CATALOG["evr-auto"]["max_tokens"], 512)
         self.assertEqual(config.MODEL_CATALOG["evr-chat"]["max_tokens"], 512)
@@ -97,6 +107,9 @@ class EvrMigrationTests(unittest.TestCase):
         continue_block = script.split("  continue)", 1)[1].split(";;", 1)[0]
         self.assertIn("start_evr_universal", memory_block)
         self.assertIn("start_evr_universal", continue_block)
+        ask_block = script.split("\n  ask)\n", 1)[1].split("\n  status|", 1)[0]
+        self.assertIn("resolve_claw_model", ask_block)
+        self.assertNotIn("evr-local", ask_block)
 
 
 if __name__ == "__main__":

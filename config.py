@@ -9,6 +9,7 @@ model auto-tuning registry, and Whisper / Voice Clone configuration.
 import os
 import json
 import shlex
+import urllib.request
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -440,19 +441,73 @@ AUTO_TUNE_ENABLED = os.getenv("NOVA_AUTO_TUNE", "1") == "1"
 MODEL_ROUTING_MODE = os.getenv("NOVA_MODEL_ROUTING", "auto").lower()
 
 
-def _resolve_default_model() -> str:
-    """Precedence: NOVA_OMLX_MODEL > NOVA_MODEL > valid persisted EVR state > evr/auto."""
-    explicit = os.getenv("NOVA_OMLX_MODEL") or os.getenv("NOVA_MODEL")
-    if explicit and explicit.strip():
-        return explicit.strip()
-    if os.getenv("NOVA_IGNORE_MODEL_STATE") == "1":
-        return DEFAULT_EVR_MODEL
+_NON_CHAT_MODEL_TOKENS = (
+    "embed", "bge-", "e5-", "minilm", "rerank", "whisper", "kokoro", "tts",
+    "flux", "sdxl", "diffusion",
+)
+
+
+def list_advertised_chat_models() -> List[str]:
+    """Return chat model ids currently advertised by evrd at /v1/models."""
+    api_key = os.getenv("OMLX_API_KEY") or OMLX_API_KEY or _local_omlx_api_key()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    url = (os.getenv("OMLX_URL") or OMLX_URL).rstrip("/") + "/v1/models"
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8")) or {}
+    except Exception:
+        return []
+    ids: List[str] = []
+    for item in payload.get("data", []) if isinstance(payload, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid.lower() == "nova-claw":
+            continue
+        low = mid.lower()
+        if any(token in low for token in _NON_CHAT_MODEL_TOKENS):
+            continue
+        ids.append(mid)
+    return ids
+
+
+def _saved_runtime_model() -> str:
     saved = load_persisted_model_state()
     saved_model = str(saved.get("model_name", "")).strip()
     saved_backend = str(saved.get("backend", "")).lower()
-    # An invalid/archived persisted backend must not override the active EVR model.
-    if saved_model and saved_backend in VALID_MODEL_BACKENDS and is_evr_model_id(saved_model):
+    # Archived/invalid backends must not override the active runtime.
+    # Non-EVR ids such as mlx-community/gpt-oss-20b-MXFP4-Q8 are valid when
+    # the persisted backend is omlx (or omitted).
+    if saved_model and (not saved_backend or saved_backend in VALID_MODEL_BACKENDS):
         return saved_model
+    return ""
+
+
+def resolve_launcher_model(advertised: Optional[List[str]] = None) -> str:
+    """Precedence: existing NOVA_MODEL env > saved model_state > evrd /v1/models.
+
+    Does not invent a model id that the server is not advertising when a live
+    model list is available.
+    """
+    explicit = os.getenv("NOVA_OMLX_MODEL") or os.getenv("NOVA_MODEL")
+    if explicit and explicit.strip():
+        return explicit.strip()
+    if os.getenv("NOVA_IGNORE_MODEL_STATE") != "1":
+        saved_model = _saved_runtime_model()
+        if saved_model:
+            return saved_model
+    listed = list(advertised) if advertised is not None else list_advertised_chat_models()
+    if listed:
+        return listed[0]
+    return ""
+
+
+def _resolve_default_model() -> str:
+    """Precedence: NOVA_OMLX_MODEL > NOVA_MODEL > saved model_state > listed/offline default."""
+    resolved = resolve_launcher_model(advertised=[])
+    if resolved:
+        return resolved
     return DEFAULT_EVR_MODEL
 
 
