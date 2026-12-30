@@ -118,6 +118,7 @@ class JobStore:
         command: str,
         working_directory: Optional[str] = None,
         checkpoint: Optional[List[Dict[str, Any]]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
         job = self.create_job(
             command=command,
@@ -125,6 +126,7 @@ class JobStore:
             working_directory=working_directory,
             metadata={
                 "kind": "agent_task",
+                **(metadata or {}),
                 **({"agent_checkpoint": checkpoint} if checkpoint is not None else {}),
             },
         )

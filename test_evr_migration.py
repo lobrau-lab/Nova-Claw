@@ -107,7 +107,7 @@ class EvrMigrationTests(unittest.TestCase):
         continue_block = script.split("  continue)", 1)[1].split(";;", 1)[0]
         self.assertIn("start_evr_universal", memory_block)
         self.assertIn("start_evr_universal", continue_block)
-        ask_block = script.split("  ask)", 1)[1].split(";;", 1)[0]
+        ask_block = script.split("\n  ask)\n", 1)[1].split("\n  status|", 1)[0]
         self.assertIn("resolve_claw_model", ask_block)
         self.assertNotIn("evr-local", ask_block)
 

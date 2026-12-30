@@ -223,6 +223,114 @@ class AskRegressionTests(unittest.TestCase):
                         "evr-local",
                     )
 
+    def test_oneshot_empty_reply_fails_closed_without_paused_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
+            store = _isolate_assistant(assistant, tmp)
+            assistant.residency.chat = lambda **kwargs: {"message": {"content": "", "tool_calls": []}}
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch("nova._build_assistant_from_args", return_value=assistant), \
+                    patch("sys.argv", ["nova", "ask", "Reply with exactly: PONG", "--no-voice"]), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    nova.main()
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("empty response", stderr.getvalue())
+            paused = [job for job in store.list_jobs(limit=20) if job["status"] == "PAUSED"]
+            self.assertEqual(paused, [])
+
+    def test_resume_keeps_read_only_from_paused_job_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = JobStore(tmp / "jobs.db")
+            task_id = store.create_agent_task(
+                "Draft a backup plan",
+                checkpoint=[
+                    {"role": "system", "content": "system"},
+                    {"role": "user", "content": "Draft a backup plan"},
+                ],
+                metadata={"read_only": True},
+            )
+            store.update_status(task_id, "PAUSED")
+
+            assistant = NovaVoiceAssistant.__new__(NovaVoiceAssistant)
+            assistant.history = []
+            assistant.last_stats = {}
+            assistant.governor = type("G", (), {"store": store})()
+            executed = []
+
+            def fake_chat(messages, tools=None, max_tokens=1024, temperature=0.2):
+                names = [(item.get("function") or {}).get("name") for item in (tools or [])]
+                self.assertNotIn("save_note", names)
+                self.assertNotIn("write_file", names)
+                if not executed:
+                    executed.append("save_note")
+                    return {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "function": {
+                                    "name": "save_note",
+                                    "arguments": {"title": "Nope", "content": "nope"},
+                                },
+                            }],
+                        }
+                    }
+                return {"message": {"content": "Plan stays in text.", "tool_calls": []}}
+
+            assistant.residency = type("R", (), {"model_name": "qwen3.5", "chat": staticmethod(fake_chat)})()
+            assistant.registry = type("Reg", (), {
+                "list_definitions": lambda self: [
+                    {"function": {"name": "save_note"}},
+                    {"function": {"name": "read_file"}},
+                ],
+                "execute": lambda self, name, args, observer=None: executed.append(name) or "wrote",
+            })()
+            assistant.memory = type("M", (), {
+                "search_memories": lambda *a, **k: [],
+                "record_harness_trace": lambda *a, **k: None,
+                "record_trace": lambda *a, **k: None,
+                "add_memory": lambda *a, **k: None,
+            })()
+            assistant.memory_manager = type("MM", (), {
+                "recall_tail": lambda self: "",
+                "rollover_if_needed": lambda self, history, **k: history,
+                "maybe_compact": lambda *a, **k: False,
+            })()
+
+            answer = assistant.resume_task(task_id, voice_output=False, max_steps=3)
+            self.assertIn("Plan stays in text.", answer)
+            self.assertNotIn("save_note", executed[1:])
+            self.assertEqual(store.get_job(task_id)["status"], "COMPLETE")
+
+    def test_read_only_offline_fallback_does_not_run_side_effects(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            assistant = NovaVoiceAssistant(allow_shell=False, allow_mac_control=False)
+            store = _isolate_assistant(assistant, tmp)
+            assistant.residency.chat = lambda **kwargs: (_ for _ in ()).throw(RuntimeError("model down"))
+            opened = {"n": 0}
+            assistant._handle_computer_control = lambda *a, **k: opened.__setitem__("n", opened["n"] + 1) or "opened"
+            with patch.object(config, "ENABLE_OFFLINE_FALLBACK", True):
+                answer = assistant.process_command(
+                    "open Safari", voice_output=False, oneshot=True, read_only=True
+                )
+            self.assertTrue(assistant.last_turn_failed)
+            self.assertIn("could not answer", answer)
+            self.assertEqual(opened["n"], 0)
+            paused = [job for job in store.list_jobs(limit=20) if job["status"] == "PAUSED"]
+            self.assertEqual(paused, [])
+
+    def test_launcher_ask_help_and_model_skip_default_resolution(self):
+        script = Path(__file__).resolve().parent.joinpath("scripts", "claw").read_text(encoding="utf-8")
+        ask_block = script.split("\n  ask)\n", 1)[1].split("\n  status|", 1)[0]
+        self.assertIn("--help|-h", ask_block)
+        self.assertIn("has_model_flag", ask_block)
+        self.assertIn("resolve_claw_model", ask_block)
+
     def test_ask_help_documents_read_only_and_exit_behavior(self):
         stdout = io.StringIO()
         with patch("sys.argv", ["nova", "ask", "--help"]), redirect_stdout(stdout):

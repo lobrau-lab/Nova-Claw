@@ -2375,6 +2375,9 @@ class NovaVoiceAssistant:
             user_text = task["command"]
             if task["status"] not in {"PAUSED", "RUNNING", "RECOVERING"}:
                 return f"Agent task '{resume_task_id}' is {task['status']} and cannot be resumed."
+            if (task.get("metadata") or {}).get("read_only"):
+                read_only = True
+                self._read_only_turn = True
             self._recover_interrupted_tool_calls(messages)
             messages = self._compact_task_messages(messages)
             task_id = resume_task_id
@@ -2480,6 +2483,7 @@ class NovaVoiceAssistant:
                 user_text,
                 working_directory=os.getcwd(),
                 checkpoint=messages,
+                metadata={"read_only": True} if read_only else None,
             )
 
         if resume_task_id:
@@ -2538,7 +2542,7 @@ class NovaVoiceAssistant:
                 )
                 self.last_stats = {}
             except Exception as e:
-                if not config.ENABLE_OFFLINE_FALLBACK:
+                if not config.ENABLE_OFFLINE_FALLBACK or read_only:
                     model_name = str(getattr(getattr(self, "residency", None), "model_name", "") or "unknown")
                     if oneshot:
                         task_store.update_status(task_id, "FAILED", failure_class="model_unavailable")
@@ -2608,11 +2612,19 @@ class NovaVoiceAssistant:
             if not tool_calls:
                 final_content = self._unwrap_json_response(msg.get("content", "").strip())
                 if not final_content:
-                    final_content = (
-                        f"Nova returned an empty response, so task completion is unconfirmed. Task ID: {task_id}\n"
-                        f"Resume with: `claw continue {task_id}`"
-                    )
-                    task_store.update_status(task_id, "PAUSED")
+                    if oneshot:
+                        final_content = (
+                            "Error: model returned an empty response for this one-shot request."
+                        )
+                        task_store.update_status(task_id, "FAILED", failure_class="empty_response")
+                        task_store.clear_agent_checkpoint(task_id)
+                        self.last_turn_failed = True
+                    else:
+                        final_content = (
+                            f"Nova returned an empty response, so task completion is unconfirmed. Task ID: {task_id}\n"
+                            f"Resume with: `claw continue {task_id}`"
+                        )
+                        task_store.update_status(task_id, "PAUSED")
                 else:
                     if self._looks_like_unexecuted_prose_tool(final_content):
                         unverified_execution_claim = True
@@ -2733,12 +2745,20 @@ class NovaVoiceAssistant:
             messages = self._compact_task_messages(messages)
             task_store.save_agent_checkpoint(task_id, messages)
         else:
-            final_content = (
-                f"I stopped after {max_steps} agent steps without confirming completion. "
-                f"Changes made so far remain. Task ID: {task_id}\n"
-                f"Resume with: `claw continue {task_id}`"
-            )
-            task_store.update_status(task_id, "PAUSED")
+            if oneshot:
+                final_content = (
+                    f"Error: one-shot ask stopped after {max_steps} agent steps without confirming completion."
+                )
+                task_store.update_status(task_id, "FAILED", failure_class="step_limit")
+                task_store.clear_agent_checkpoint(task_id)
+                self.last_turn_failed = True
+            else:
+                final_content = (
+                    f"I stopped after {max_steps} agent steps without confirming completion. "
+                    f"Changes made so far remain. Task ID: {task_id}\n"
+                    f"Resume with: `claw continue {task_id}`"
+                )
+                task_store.update_status(task_id, "PAUSED")
         emitter = getattr(self, "telemetry_emitter", None)
         active_model_name = str(getattr(getattr(self, "residency", None), "model_name", "unknown") or "unknown")
         if emitter is not None:
