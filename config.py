@@ -519,6 +519,10 @@ MLX_MODEL_PATH = DEFAULT_MODEL
 
 # Retained for callers that still use the legacy Ollama configuration name.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+
+# BrightKB offline knowledge utility-belt server
+BRIGHTKB_URL = os.getenv("NOVA_BRIGHTKB_URL", "http://127.0.0.1:9835").rstrip("/")
+BRIGHTKB_TIMEOUT_SECONDS = float(os.getenv("NOVA_BRIGHTKB_TIMEOUT", "5.0"))
 if os.getenv("NOVA_OFFLINE", "0") == "1":
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
 MODEL_KEEP_ALIVE = 99

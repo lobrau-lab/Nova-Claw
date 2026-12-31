@@ -22,18 +22,35 @@ from typing import Dict, Any, Optional, List, Tuple, Callable
 import config
 
 _HARMONY_SPECIAL_RE = re.compile(r"<\|(?:start|end|return|call|channel|message|constrain)\|>")
-_HARMONY_COMMENTARY_RE = re.compile(
-    r"<\|channel\|>commentary\s+to=functions\.([A-Za-z0-9_]+)(?:[^<]*<\|constrain\|>\w+)?\s*<\|message\|>\s*(\{.*?\})(?:<\|call\|>|<\|end\|>|$)",
+_HARMONY_COMMENTARY_HEADER_RE = re.compile(
+    r"(?:<\|channel\|>)?commentary\s+to=functions\.([A-Za-z0-9_]+)(?:[^<{]*<\|constrain\|>\w+|\s+json)?\s*(?:<\|message\|>)?\s*",
     re.DOTALL,
 )
 
 
 def _extract_harmony_tool_calls(text: str) -> List[Dict[str, Any]]:
     calls: List[Dict[str, Any]] = []
-    for name, raw_args in _HARMONY_COMMENTARY_RE.findall(text or ""):
+    if not text:
+        return calls
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(text):
+        match = _HARMONY_COMMENTARY_HEADER_RE.search(text, pos)
+        if not match:
+            break
+        name = match.group(1)
+        brace = text.find("{", match.end())
+        if brace == -1:
+            break
+        # Reject headers separated from `{` by non-whitespace/non-tag prose.
+        between = _HARMONY_SPECIAL_RE.sub("", text[match.end():brace]).strip()
+        if between:
+            pos = match.end()
+            continue
         try:
-            parsed = json.loads(raw_args)
+            parsed, end_idx = decoder.raw_decode(text, brace)
         except json.JSONDecodeError:
+            pos = match.end()
             continue
         if isinstance(parsed, dict):
             calls.append({
@@ -41,7 +58,61 @@ def _extract_harmony_tool_calls(text: str) -> List[Dict[str, Any]]:
                 "type": "function",
                 "function": {"name": name, "arguments": parsed},
             })
+        pos = end_idx
     return calls
+
+
+def _extract_bare_tool_call(
+    text: str,
+    tools: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Recover a bare argument JSON object (e.g. `{"path": ..., "content": ...}`)
+    when it covers the entire message and uniquely matches one declared tool schema.
+    """
+    if not text or not tools:
+        return []
+    raw = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        raw = fenced.group(1).strip()
+    if not (raw.startswith("{") and raw.endswith("}")):
+        return []
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(obj, dict) or not obj:
+        return []
+    # Never treat a chat response wrapper as a tool call.
+    if set(obj.keys()) == {"response"}:
+        return []
+
+    obj_keys = set(obj.keys())
+    matches: List[str] = []
+    for definition in tools:
+        fn = definition.get("function") if isinstance(definition, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        params = fn.get("parameters") or {}
+        if not isinstance(params, dict):
+            continue
+        required = set(params.get("required") or [])
+        props = set((params.get("properties") or {}).keys())
+        if not required or not props:
+            continue
+        if required.issubset(obj_keys) and obj_keys.issubset(props):
+            matches.append(name)
+
+    if len(matches) != 1:
+        return []
+    return [{
+        "id": "",
+        "type": "function",
+        "function": {"name": matches[0], "arguments": obj},
+    }]
 
 
 def _strip_harmony_channels(text: str) -> str:
@@ -506,6 +577,11 @@ class ModelResidencyManager:
                 content = ""
         if content:
             content = _strip_harmony_channels(content)
+        if not tool_calls and content and tools:
+            bare_extracted = _extract_bare_tool_call(content, tools)
+            if bare_extracted:
+                tool_calls = bare_extracted
+                content = ""
         if not tool_calls and not content:
             raise RuntimeError(
                 f"EVR Universe returned an empty assistant message for model '{self.model_name}'"

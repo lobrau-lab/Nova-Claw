@@ -92,6 +92,7 @@ class SkillRegistry:
         "ideas", "connections", "link", "crawl",
         "weather", "wether", "forecast", "temperature", "news", "latest",
         "currently", "today", "price", "stock", "score", "lookup", "urban",
+        "brightkb", "kb", "howto", "how-to", "knowledge",
     )
 
     def select_definitions(
@@ -142,6 +143,15 @@ class SkillRegistry:
         live_cues = ("weather", "wether", "forecast", "temperature", "news", "latest", "currently", "right now", "today", "price", "stock")
         if any(c in low for c in live_cues) and "search_online" in self._skills:
             selected["search_online"] = self._skills["search_online"]
+
+        # Always include BrightKB utility-belt tools when offline knowledge/how-to cues appear.
+        kb_cues = ("brightkb", "kb", "howto", "how-to", "how to", "knowledge base")
+        if any(_re.search(r"\b" + _re.escape(c) + r"\b", low) for c in kb_cues):
+            for kb_tool in ("brightkb_query", "brightkb_howto"):
+                if kb_tool in self._skills:
+                    selected[kb_tool] = self._skills[kb_tool]
+            if any(c in low for c in ("brightkb", "status", "module", "modules", "packs")) and "brightkb_status" in self._skills:
+                selected["brightkb_status"] = self._skills["brightkb_status"]
 
         budget = max(len(selected), int(max_tools))
         for skill in self.match_skills(text, top_k=budget):

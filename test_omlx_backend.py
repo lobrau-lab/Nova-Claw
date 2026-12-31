@@ -277,6 +277,128 @@ class OmlxBackendTests(unittest.TestCase):
         self.assertEqual(result["message"]["content"], "Hello cleanly!")
         self.assertNotIn("<|channel|>", result["message"]["content"])
 
+    def test_harmony_nested_braces_and_bare_write_file_recovery(self):
+        from core.residency import _extract_harmony_tool_calls
+
+        py_code = 'SUPPORTED = {"good", "service"}\nprint(f"{len(SUPPORTED)}")\n'
+        harmony_nested = (
+            "<|channel|>commentary to=functions.write_file <|constrain|>json<|message|>"
+            + json.dumps({"path": "/tmp/load_catalog.py", "content": py_code})
+        )
+        calls = _extract_harmony_tool_calls(harmony_nested)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "write_file")
+        self.assertEqual(calls[0]["function"]["arguments"]["content"], py_code)
+
+        detokenized = (
+            "commentary to=functions.write_file json"
+            + json.dumps({"path": "/tmp/load_catalog.py", "content": py_code})
+        )
+        calls_detok = _extract_harmony_tool_calls(detokenized)
+        self.assertEqual(len(calls_detok), 1)
+        self.assertEqual(calls_detok[0]["function"]["name"], "write_file")
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "verify_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "expected_text": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            },
+        ]
+
+        class BareWriteResponse(FakeResponse):
+            def read(self):
+                return json.dumps({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({"path": "/tmp/load_catalog.py", "content": py_code}),
+                        },
+                    }],
+                }).encode()
+
+        manager = ModelResidencyManager.__new__(ModelResidencyManager)
+        manager.backend = "omlx"
+        manager.model_name = "mlx-community/gpt-oss-20b-MXFP4-Q8"
+        with patch("core.residency.urllib.request.urlopen", return_value=BareWriteResponse()):
+            result = manager._chat_omlx([{"role": "user", "content": "write loader"}], tools, 512, 0.2)
+        self.assertEqual(len(result["message"]["tool_calls"]), 1)
+        self.assertEqual(result["message"]["tool_calls"][0]["function"]["name"], "write_file")
+        self.assertEqual(result["message"]["tool_calls"][0]["function"]["arguments"]["content"], py_code)
+        self.assertEqual(result["message"]["content"], "")
+
+        # Ambiguous bare {"path": ...} matching both read_file and verify_file must NOT be guessed.
+        class AmbiguousBareResponse(FakeResponse):
+            def read(self):
+                return json.dumps({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({"path": "/tmp/load_catalog.py"}),
+                        },
+                    }],
+                }).encode()
+
+        with patch("core.residency.urllib.request.urlopen", return_value=AmbiguousBareResponse()):
+            amb = manager._chat_omlx([{"role": "user", "content": "check"}], tools, 128, 0.2)
+        self.assertEqual(amb["message"]["tool_calls"], [])
+
+    def test_write_file_rejects_broken_python_and_json_syntax(self):
+        from voice.assistant import NovaVoiceAssistant
+
+        assistant = NovaVoiceAssistant.__new__(NovaVoiceAssistant)
+        assistant._emit_telemetry = lambda *args, **kwargs: None
+        assistant._check_perm = lambda *args, **kwargs: None
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            py_target = Path(tmp) / "load_catalog.py"
+            py_target.write_text("x = 1\n", encoding="utf-8")
+            bad_py = '""\\nimport json\nclass Catalog:\n    self.\n'
+            res_bad_py = assistant._handle_write_file(str(py_target), bad_py)
+            self.assertIn("Error: refused to write invalid Python syntax", res_bad_py)
+            self.assertEqual(py_target.read_text(encoding="utf-8"), "x = 1\n")
+
+            res_ok_py = assistant._handle_write_file(str(py_target), "x = 2\n")
+            self.assertIn("Wrote", res_ok_py)
+            self.assertEqual(py_target.read_text(encoding="utf-8"), "x = 2\n")
+
+            json_target = Path(tmp) / "catalog.json"
+            res_bad_json = assistant._handle_write_file(str(json_target), '{"items": [')
+            self.assertIn("Error: refused to write invalid JSON", res_bad_json)
+            self.assertFalse(json_target.exists())
+
+            res_ok_json = assistant._handle_write_file(str(json_target), '{"items": []}\n')
+            self.assertIn("Wrote", res_ok_json)
+            self.assertTrue(json_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
