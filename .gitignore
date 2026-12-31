@@ -37,3 +37,4 @@ corpora/
 *.pt
 *.pth
 *.onnx
+SOUL.md
